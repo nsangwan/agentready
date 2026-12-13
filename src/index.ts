@@ -1,5 +1,6 @@
 import { compileAndVerifyBundle, searchBundleKnowledge } from "./compiler";
 import { AgentReadyDO } from "./do";
+import { captureSentryInBackground } from "./sentry";
 import type {
   AuditReport,
   CompiledBundle,
@@ -23,6 +24,7 @@ export { AgentReadyDO };
 
 type WorkerEnv = Env & {
   POLAR_WEBHOOK_SECRET?: string;
+  SENTRY_DSN?: string;
 };
 
 type FetcherOverride = {
@@ -586,6 +588,14 @@ async function handleGlobalMcpMessage(
         resolveProbeFetcher(domainArg, appOrigin, env, ctx, overrideFetcher),
       );
       if (!res.ok) {
+        captureSentryInBackground(ctx, {
+          dsn: env.SENTRY_DSN,
+          level: "warning",
+          route: "POST /mcp#audit_domain_agent_readiness",
+          domain: domainArg,
+          message: `MCP audit failed: ${res.error}`,
+          fetcher: telemetryFetcher,
+        });
         return {
           jsonrpc: "2.0",
           id,
@@ -625,6 +635,15 @@ async function handleGlobalMcpMessage(
         fetcher: resolveProbeFetcher(domainArg, appOrigin, env, ctx, overrideFetcher),
       });
       if (!res.ok) {
+        captureSentryInBackground(ctx, {
+          dsn: env.SENTRY_DSN,
+          level: "warning",
+          route: "POST /mcp#compile_verified_llms_txt",
+          domain: domainArg,
+          message: `MCP compile failed (${res.code}): ${res.error}`,
+          extraTags: { code: res.code },
+          fetcher: telemetryFetcher,
+        });
         return {
           jsonrpc: "2.0",
           id,
@@ -1077,7 +1096,27 @@ export async function handleWorkerRequest(
       const result = await executeAndPersistAudit(rawDomain, env, probeFetcherFor(rawDomain));
       if (!result.ok) {
         emitTelemetry(ctx, "friction", "audit_blocked", { input: rawDomain.slice(0, 80), reason: result.error }, fetcher);
+        captureSentryInBackground(ctx, {
+          dsn: env.SENTRY_DSN,
+          level: "warning",
+          route: "POST /api/v1/audit",
+          domain: rawDomain,
+          message: `Audit validation or probe failed: ${result.error}`,
+          fetcher,
+        });
         return jsonResponse({ ok: false, error: result.error }, result.status);
+      }
+
+      if ((result.report.fetchSummary["/"]?.status ?? 0) === 0 || (result.report.fetchSummary["/"]?.status ?? 0) >= 500) {
+        captureSentryInBackground(ctx, {
+          dsn: env.SENTRY_DSN,
+          level: "warning",
+          route: "POST /api/v1/audit",
+          domain: result.report.domain,
+          message: `Target origin unreachable during audit (${result.report.fetchSummary["/"]?.error || result.report.fetchSummary["/"]?.status})`,
+          extra: { fetchSummary: result.report.fetchSummary },
+          fetcher,
+        });
       }
 
       emitTelemetry(
@@ -1139,6 +1178,15 @@ export async function handleWorkerRequest(
           { input: rawDomain.slice(0, 80), code: compiled.code },
           fetcher,
         );
+        captureSentryInBackground(ctx, {
+          dsn: env.SENTRY_DSN,
+          level: "warning",
+          route: "POST /api/v1/compile",
+          domain: rawDomain,
+          message: `Compile failed (${compiled.code}): ${compiled.error}`,
+          extraTags: { code: compiled.code },
+          fetcher,
+        });
         return jsonResponse(
           {
             ok: false,
@@ -1189,6 +1237,13 @@ export async function handleWorkerRequest(
       const verified = await verifyPolarWebhookSignature(request, rawBody, env.POLAR_WEBHOOK_SECRET);
       if (!verified) {
         emitTelemetry(ctx, "friction", "polar_webhook_invalid_signature", {}, fetcher);
+        captureSentryInBackground(ctx, {
+          dsn: env.SENTRY_DSN,
+          level: "warning",
+          route: "POST /api/webhooks/polar",
+          message: "Rejected invalid Polar webhook HMAC signature",
+          fetcher,
+        });
         return jsonResponse({ ok: false, error: "Invalid Polar webhook HMAC signature." }, 401);
       }
 
@@ -1363,6 +1418,14 @@ export async function handleWorkerRequest(
       const rawDom = decodeURIComponent(path.slice("/audit/".length)).replace(/\/+$/, "");
       const validated = normalizeAndValidateDomain(rawDom);
       if (!validated.ok) {
+        captureSentryInBackground(ctx, {
+          dsn: env.SENTRY_DSN,
+          level: "warning",
+          route: "GET /audit/:domain",
+          domain: rawDom,
+          message: `Blocked audit scorecard route: ${validated.error}`,
+          fetcher,
+        });
         return htmlResponse(
           renderLayout({
             title: "Blocked or Invalid Domain — AgentReady",
@@ -1433,7 +1496,21 @@ export async function handleWorkerRequest(
     return jsonResponse({ ok: false, error: `Route ${method} ${path} not found.` }, 404);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const inferredDomain = path.startsWith("/audit/")
+      ? decodeURIComponent(path.slice("/audit/".length)).split("/")[0]
+      : path.startsWith("/mcp/")
+        ? decodeURIComponent(path.slice("/mcp/".length)).split("/")[0]
+        : undefined;
     emitTelemetry(ctx, "error", "unhandled_worker_exception", { path, message }, fetcher);
+    captureSentryInBackground(ctx, {
+      dsn: env.SENTRY_DSN,
+      level: "error",
+      route: `${method} ${path}`,
+      domain: inferredDomain,
+      message: `Unhandled Worker exception: ${message}`,
+      error: err,
+      fetcher,
+    });
     return jsonResponse({ ok: false, error: "Internal verifier error." }, 500);
   }
 }

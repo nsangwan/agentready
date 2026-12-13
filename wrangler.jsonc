@@ -42,6 +42,7 @@
     "APP_ORIGIN": "https://agentready.preps.in",
     "POLAR_CHECKOUT_URL": "https://buy.polar.sh/polar_cl_1fmaBRsouwWWV63Cnj7PH6WjH7gncyPkGtsPM1SE7ps",
     "POLAR_PRODUCT_ID": "5286d9b4-c356-4d49-b142-e2e0c043054f",
-    "INDEXNOW_KEY": "8f3c4a2e91b04d7e6a5c1f8b3e9204d1"
+    "INDEXNOW_KEY": "8f3c4a2e91b04d7e6a5c1f8b3e9204d1",
+    "SENTRY_DSN": "https://4d507a785e0b3d56997b3a55ff20cbc6@o4511750465650688.ingest.de.sentry.io/4512593906892880"
   }
 }

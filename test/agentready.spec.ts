@@ -7,6 +7,7 @@ import {
 import { describe, expect, it } from "vitest";
 import { compileAndVerifyBundle } from "../src/compiler";
 import { handleWorkerRequest } from "../src/index";
+import { buildSentryEnvelope, parseSentryDsn } from "../src/sentry";
 import type { ResourceMap } from "../src/types";
 import {
   AUDIT_PATHS,
@@ -961,5 +962,79 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     const idxNow = await SELF.fetch(`https://agentready.preps.in/${key}.txt`);
     expect(idxNow.status).toBe(200);
     expect(await idxNow.text()).toBe(key);
+  });
+});
+
+describe("7. Sentry Envelope Error & Friction Telemetry (pistack-agentready)", () => {
+  const realDsn =
+    "https://4d507a785e0b3d56997b3a55ff20cbc6@o4511750465650688.ingest.de.sentry.io/4512593906892880";
+
+  it("parses pistack-agentready Sentry DSN into the DE ingest envelope endpoint", () => {
+    const parsed = parseSentryDsn(realDsn);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.projectId).toBe("4512593906892880");
+    expect(parsed?.publicKey).toBe("4d507a785e0b3d56997b3a55ff20cbc6");
+    expect(parsed?.envelopeUrl).toBe(
+      "https://o4511750465650688.ingest.de.sentry.io/api/4512593906892880/envelope/?sentry_key=4d507a785e0b3d56997b3a55ff20cbc6&sentry_version=7&sentry_client=pistack-agentready%2F1.0.0",
+    );
+  });
+
+  it("serializes 3-line newline-delimited Sentry envelopes with app, route, and domain tags", () => {
+    const parsed = parseSentryDsn(realDsn)!;
+    const { eventId, body } = buildSentryEnvelope(parsed, {
+      level: "error",
+      route: "POST /api/v1/compile",
+      domain: "acmecloud.io",
+      message: "Unhandled compiler failure",
+      error: new TypeError("Unexpected token"),
+    });
+    expect(eventId).toMatch(/^[0-9a-f]{32}$/);
+    const lines = body.trim().split("\n");
+    expect(lines).toHaveLength(3);
+    const header = JSON.parse(lines[0]) as { event_id: string; dsn: string };
+    const itemHdr = JSON.parse(lines[1]) as { type: string };
+    const event = JSON.parse(lines[2]) as {
+      tags: Record<string, string>;
+      exception: { values: Array<{ type: string; value: string }> };
+    };
+    expect(header.event_id).toBe(eventId);
+    expect(itemHdr.type).toBe("event");
+    expect(event.tags).toEqual({
+      app: "agentready",
+      route: "POST /api/v1/compile",
+      domain: "acmecloud.io",
+    });
+    expect(event.exception.values[0].type).toBe("TypeError");
+  });
+
+  it("dispatches non-blocking Sentry envelopes + ops.preps.in events inside ctx.waitUntil on audit/compile failures", async () => {
+    const capturedCalls: Array<{ url: string; body: string }> = [];
+    const spyFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      capturedCalls.push({ url, body: typeof init?.body === "string" ? init.body : "" });
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    const badAudit = await invokeWorker(
+      new Request("https://agentready.preps.in/api/v1/audit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ domain: "http://127.0.0.1:9000" }),
+      }),
+      { externalFetcher: spyFetcher },
+    );
+    expect(badAudit.status).toBe(400);
+
+    const sentryCall = capturedCalls.find((c) => c.url.includes("ingest.de.sentry.io/api/4512593906892880/envelope/"));
+    const opsCall = capturedCalls.find((c) => c.url.includes("ops.preps.in/v1/ingest"));
+    expect(sentryCall).toBeDefined();
+    expect(opsCall).toBeDefined();
+
+    const eventLine = sentryCall!.body.trim().split("\n")[2];
+    const parsedEvent = JSON.parse(eventLine) as { tags: Record<string, string>; level: string };
+    expect(parsedEvent.level).toBe("warning");
+    expect(parsedEvent.tags.app).toBe("agentready");
+    expect(parsedEvent.tags.route).toBe("POST /api/v1/audit");
+    expect(parsedEvent.tags.domain).toBe("http://127.0.0.1:9000");
   });
 });
