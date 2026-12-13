@@ -385,6 +385,27 @@ async function verifyPolarWebhookSignature(
   return false;
 }
 
+function resolveProbeFetcher(
+  rawDomain: string,
+  appOrigin: string,
+  env: WorkerEnv,
+  ctx: ExecutionContext,
+  overrideFetcher?: typeof fetch,
+): typeof fetch {
+  if (overrideFetcher) return overrideFetcher;
+  const validated = normalizeAndValidateDomain(rawDomain);
+  try {
+    const selfHost = new URL(appOrigin).hostname.toLowerCase();
+    if (validated.ok && validated.domain === selfHost) {
+      return ((input: RequestInfo | URL, init?: RequestInit) =>
+        handleWorkerRequest(new Request(input, init), env, ctx)) as typeof fetch;
+    }
+  } catch {
+    // fallback to global fetch
+  }
+  return fetch;
+}
+
 async function executeAndPersistAudit(
   rawDomain: string,
   env: WorkerEnv,
@@ -500,8 +521,9 @@ async function handleGlobalMcpMessage(
   env: WorkerEnv,
   ctx: ExecutionContext,
   appOrigin: string,
-  fetcher: typeof fetch,
+  overrideFetcher?: typeof fetch,
 ): Promise<Record<string, unknown> | null> {
+  const telemetryFetcher = overrideFetcher ?? fetch;
   const hasId = Object.prototype.hasOwnProperty.call(msg, "id");
   if (!hasId) {
     return null; // JSON-RPC notification
@@ -554,11 +576,15 @@ async function handleGlobalMcpMessage(
         ? (msg.params.arguments as Record<string, unknown>)
         : {};
 
-    emitTelemetry(ctx, "funnel", "mcp_call", { scope: "global", tool: toolName }, fetcher);
+    emitTelemetry(ctx, "funnel", "mcp_call", { scope: "global", tool: toolName }, telemetryFetcher);
 
     if (toolName === "audit_domain_agent_readiness") {
       const domainArg = typeof args.domain === "string" ? args.domain : "";
-      const res = await executeAndPersistAudit(domainArg, env, fetcher);
+      const res = await executeAndPersistAudit(
+        domainArg,
+        env,
+        resolveProbeFetcher(domainArg, appOrigin, env, ctx, overrideFetcher),
+      );
       if (!res.ok) {
         return {
           jsonrpc: "2.0",
@@ -596,7 +622,7 @@ async function handleGlobalMcpMessage(
         licenseKey: licenseArg,
         env,
         appOrigin,
-        fetcher,
+        fetcher: resolveProbeFetcher(domainArg, appOrigin, env, ctx, overrideFetcher),
       });
       if (!res.ok) {
         return {
@@ -786,6 +812,8 @@ export async function handleWorkerRequest(
   const method = request.method.toUpperCase();
   const appOrigin = (env.APP_ORIGIN || `${url.protocol}//${url.host}`).replace(/\/$/, "");
   const polarCheckoutUrl = env.POLAR_CHECKOUT_URL;
+  const probeFetcherFor = (rawDom: string) =>
+    resolveProbeFetcher(rawDom, appOrigin, env, ctx, overrides?.externalFetcher);
 
   if (method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -882,7 +910,13 @@ export async function handleWorkerRequest(
       if (Array.isArray(payload)) {
         const responses: Record<string, unknown>[] = [];
         for (const item of payload) {
-          const r = await handleGlobalMcpMessage(item as JsonRpcRequest, env, ctx, appOrigin, fetcher);
+        const r = await handleGlobalMcpMessage(
+          item as JsonRpcRequest,
+          env,
+          ctx,
+          appOrigin,
+          overrides?.externalFetcher,
+        );
           if (r) responses.push(r);
         }
         if (responses.length === 0) {
@@ -891,7 +925,13 @@ export async function handleWorkerRequest(
         return jsonResponse(responses, 200);
       }
 
-      const rpcResp = await handleGlobalMcpMessage(payload as JsonRpcRequest, env, ctx, appOrigin, fetcher);
+      const rpcResp = await handleGlobalMcpMessage(
+        payload as JsonRpcRequest,
+        env,
+        ctx,
+        appOrigin,
+        overrides?.externalFetcher,
+      );
       if (!rpcResp) {
         return new Response(null, { status: 202, headers: CORS_HEADERS });
       }
@@ -941,7 +981,7 @@ export async function handleWorkerRequest(
       let bundle = stateRes.ok ? stateRes.data.bundle : null;
 
       if (!report || !resources) {
-        const audited = await auditDomain(validated.domain, { fetcher });
+        const audited = await auditDomain(validated.domain, { fetcher: probeFetcherFor(validated.domain) });
         if (!audited.ok) {
           return jsonResponse(
             { jsonrpc: "2.0", id: null, error: { code: -32603, message: audited.error } },
@@ -1034,7 +1074,7 @@ export async function handleWorkerRequest(
         }
       }
 
-      const result = await executeAndPersistAudit(rawDomain, env, fetcher);
+      const result = await executeAndPersistAudit(rawDomain, env, probeFetcherFor(rawDomain));
       if (!result.ok) {
         emitTelemetry(ctx, "friction", "audit_blocked", { input: rawDomain.slice(0, 80), reason: result.error }, fetcher);
         return jsonResponse({ ok: false, error: result.error }, result.status);
@@ -1088,7 +1128,7 @@ export async function handleWorkerRequest(
         licenseKey,
         env,
         appOrigin,
-        fetcher,
+        fetcher: probeFetcherFor(rawDomain),
       });
 
       if (!compiled.ok) {
@@ -1273,7 +1313,7 @@ export async function handleWorkerRequest(
       let report = state.ok ? state.data.report : null;
 
       if (!report) {
-        const audited = await executeAndPersistAudit(validated.domain, env, fetcher);
+        const audited = await executeAndPersistAudit(validated.domain, env, probeFetcherFor(validated.domain));
         if (audited.ok) {
           report = audited.report;
         }
@@ -1342,7 +1382,7 @@ export async function handleWorkerRequest(
       const bundle = state.ok ? state.data.bundle : null;
 
       if (!report) {
-        const audited = await executeAndPersistAudit(validated.domain, env, fetcher);
+        const audited = await executeAndPersistAudit(validated.domain, env, probeFetcherFor(validated.domain));
         if (!audited.ok) {
           return htmlResponse(
             renderLayout({

@@ -338,13 +338,13 @@ async function trySynthesizeLlmsTxtWithAi(
           { role: "system", content: systemPrompt },
           { role: "user", content: userPrompt },
         ],
-        max_tokens: 900,
+        max_tokens: 650,
         temperature: 0.15,
       })
       .catch(() => null);
 
     const timeoutPromise = new Promise<never>((_, reject) => {
-      timeoutId = setTimeout(() => reject(new Error("AI timeout")), 4_500);
+      timeoutId = setTimeout(() => reject(new Error("AI timeout")), 10_000);
     });
 
     const rawResult = (await Promise.race([aiCall, timeoutPromise])) as Record<string, unknown> | null;
