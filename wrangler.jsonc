@@ -1,0 +1,47 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agentready",
+  "account_id": "ebab7ac149fc15a373ae1a6a7043f8c8",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "routes": [
+    {
+      "pattern": "agentready.preps.in",
+      "zone_id": "15fe5ff1b638adee147fc770f5ec6c80",
+      "custom_domain": true
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS"
+  },
+  "ai": {
+    "binding": "AI"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "AGENT_DO",
+        "class_name": "AgentReadyDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["AgentReadyDO"]
+    }
+  ],
+  "vars": {
+    "APP_ORIGIN": "https://agentready.preps.in",
+    "POLAR_CHECKOUT_URL": "https://buy.polar.sh/polar_cl_1fmaBRsouwWWV63Cnj7PH6WjH7gncyPkGtsPM1SE7ps",
+    "POLAR_PRODUCT_ID": "5286d9b4-c356-4d49-b142-e2e0c043054f",
+    "INDEXNOW_KEY": "8f3c4a2e91b04d7e6a5c1f8b3e9204d1"
+  }
+}

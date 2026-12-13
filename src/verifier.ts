@@ -1,0 +1,2024 @@
+import type {
+  AuditReport,
+  ExtractedDomainSignals,
+  ExtractedLink,
+  FetchDiagnostic,
+  FetchedResource,
+  Grade,
+  OpenApiOperation,
+  PillarId,
+  PillarSummary,
+  ResourceMap,
+  RuleResult,
+} from "./types";
+
+export const AUDIT_PATHS = [
+  "/",
+  "/robots.txt",
+  "/sitemap.xml",
+  "/llms.txt",
+  "/.well-known/mcp.json",
+  "/openapi.json",
+] as const;
+
+export const FETCH_TIMEOUT_MS = 6_000;
+export const MAX_RESOURCE_BYTES = 250 * 1024; // 250 KB
+const MAX_REDIRECT_HOPS = 4;
+
+const BLOCKED_EXACT_HOSTS = new Set([
+  "localhost",
+  "local",
+  "broadcasthost",
+  "ip6-localhost",
+  "ip6-loopback",
+  "metadata",
+  "metadata.google.internal",
+  "instance-data",
+  "host.docker.internal",
+  "kubernetes.default",
+  "kubernetes.default.svc",
+  "lvh.me",
+]);
+
+const BLOCKED_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".localdomain",
+  ".internal",
+  ".intranet",
+  ".corp",
+  ".lan",
+  ".home.arpa",
+  ".arpa",
+  ".invalid",
+  ".nip.io",
+  ".sslip.io",
+  ".xip.io",
+  ".localtest.me",
+  ".lvh.me",
+];
+
+export function scoreToGrade(score: number): Grade {
+  if (score >= 90) return "A";
+  if (score >= 80) return "B";
+  if (score >= 65) return "C";
+  if (score >= 50) return "D";
+  return "F";
+}
+
+export function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return false;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return false;
+    const n = Number(part);
+    if (n < 0 || n > 255) return false;
+    octets.push(n);
+  }
+  const [a, b, c] = octets;
+  if (a === 0) return true; // 0.0.0.0/8 current network
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud IMDS
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+export function isIpLiteral(host: string): boolean {
+  const stripped = host.replace(/^\[|\]$/g, "");
+  if (stripped.includes(":")) return true; // IPv6 literal
+  if (/^\d+$/.test(stripped)) return true; // decimal integer IPv4
+  if (/^0x[0-9a-f]+$/i.test(stripped)) return true; // hex integer IPv4
+  const labels = stripped.split(".");
+  if (labels.every((l) => /^\d+$/.test(l) || /^0x[0-9a-f]+$/i.test(l))) {
+    return true; // dotted decimal/octal/hex IPv4
+  }
+  return false;
+}
+
+export function validatePublicHostname(rawHost: string): { ok: true; hostname: string } | { ok: false; error: string } {
+  const hostname = rawHost.trim().toLowerCase().replace(/\.$/, "");
+  if (!hostname) {
+    return { ok: false, error: "Domain cannot be empty." };
+  }
+  if (hostname.length > 253) {
+    return { ok: false, error: "Domain exceeds maximum 253-character DNS length." };
+  }
+  if (hostname.includes("[") || hostname.includes("]") || hostname.includes(":")) {
+    return { ok: false, error: "IPv6 literals and port suffixes are blocked; provide a public registered domain." };
+  }
+  if (isIpLiteral(hostname)) {
+    if (isPrivateOrReservedIpv4(hostname)) {
+      return { ok: false, error: "Private, loopback, link-local, and CGNAT IP literals are blocked (SSRF protection)." };
+    }
+    return { ok: false, error: "Raw IP literals are blocked; provide a public registered domain name." };
+  }
+  if (BLOCKED_EXACT_HOSTS.has(hostname)) {
+    return { ok: false, error: `Reserved internal hostname "${hostname}" is blocked (SSRF protection).` };
+  }
+  for (const suffix of BLOCKED_SUFFIXES) {
+    if (hostname.endsWith(suffix)) {
+      return { ok: false, error: `Internal or rebinding domain suffix "${suffix}" is blocked (SSRF protection).` };
+    }
+  }
+  const labels = hostname.split(".");
+  if (labels.length < 2) {
+    return { ok: false, error: "Single-label hostnames are blocked; enter a full public domain such as example.com." };
+  }
+  for (const label of labels) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) {
+      return { ok: false, error: `Invalid DNS label "${label}" in domain.` };
+    }
+  }
+  const tld = labels[labels.length - 1];
+  if (!/^(?:[a-z]{2,24}|xn--[a-z0-9]{2,59})$/.test(tld)) {
+    return { ok: false, error: `Invalid top-level domain ".${tld}".` };
+  }
+  return { ok: true, hostname };
+}
+
+export function normalizeAndValidateDomain(
+  rawInput: string,
+): { ok: true; domain: string; originUrl: string } | { ok: false; error: string } {
+  if (typeof rawInput !== "string") {
+    return { ok: false, error: "Domain input must be a string." };
+  }
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Enter a public domain name to run the Agent-Readiness audit." };
+  }
+  if (trimmed.length > 512) {
+    return { ok: false, error: "Input URL exceeds maximum allowed length." };
+  }
+
+  let candidate = trimmed;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    if (!/^https?:\/\//i.test(trimmed)) {
+      return { ok: false, error: "Only public HTTP/HTTPS domains are supported." };
+    }
+  } else {
+    candidate = `https://${trimmed}`;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return { ok: false, error: "Malformed URL or domain name." };
+  }
+
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { ok: false, error: "Only HTTP and HTTPS protocols are permitted." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "URLs containing embedded credentials are blocked." };
+  }
+  if (parsed.port && parsed.port !== "443" && parsed.port !== "80") {
+    return { ok: false, error: "Non-standard ports are blocked; public web endpoints must listen on 443 or 80." };
+  }
+
+  const hostCheck = validatePublicHostname(parsed.hostname);
+  if (!hostCheck.ok) {
+    return hostCheck;
+  }
+
+  return {
+    ok: true,
+    domain: hostCheck.hostname,
+    originUrl: `https://${hostCheck.hostname}`,
+  };
+}
+
+function validateRedirectUrl(target: URL): { ok: true } | { ok: false; error: string } {
+  if (target.protocol !== "https:" && target.protocol !== "http:") {
+    return { ok: false, error: "Blocked redirect to non-HTTP(S) scheme." };
+  }
+  if (target.username || target.password) {
+    return { ok: false, error: "Blocked redirect containing credentials." };
+  }
+  if (target.port && target.port !== "443" && target.port !== "80") {
+    return { ok: false, error: "Blocked redirect to non-standard port." };
+  }
+  const hostCheck = validatePublicHostname(target.hostname);
+  if (!hostCheck.ok) {
+    return { ok: false, error: `Blocked unsafe redirect target: ${hostCheck.error}` };
+  }
+  return { ok: true };
+}
+
+async function readBodyBounded(
+  response: Response,
+  maxBytes: number,
+): Promise<{ text: string; byteLength: number; truncated: boolean }> {
+  if (!response.body) {
+    return { text: "", byteLength: 0, truncated: false };
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total + value.byteLength > maxBytes) {
+        const remaining = maxBytes - total;
+        if (remaining > 0) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+        }
+        truncated = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const decoder = new TextDecoder("utf-8");
+  return {
+    text: decoder.decode(merged),
+    byteLength: total,
+    truncated,
+  };
+}
+
+export async function fetchResourceSafe(
+  originUrl: string,
+  path: string,
+  fetcher: typeof fetch = fetch,
+  timeoutMs: number = FETCH_TIMEOUT_MS,
+): Promise<FetchedResource> {
+  const startedAt = Date.now();
+  const initialUrl = `${originUrl}${path}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort("timeout"), timeoutMs);
+
+  try {
+    let currentUrl = initialUrl;
+    let response: Response | null = null;
+
+    for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+      const acceptHeader =
+        path === "/"
+          ? "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"
+          : path.endsWith(".json")
+            ? "application/json,text/plain;q=0.8,*/*;q=0.5"
+            : path.endsWith(".xml")
+              ? "application/xml,text/xml;q=0.9,*/*;q=0.5"
+              : "text/markdown,text/plain;q=0.9,*/*;q=0.5";
+
+      const res = await fetcher(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          Accept: acceptHeader,
+          "User-Agent": "AgentReadyVerifier/1.0 (+https://agentready.preps.in)",
+        },
+      });
+
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const location = res.headers.get("location");
+        await res.body?.cancel().catch(() => {});
+        if (!location) {
+          response = res;
+          break;
+        }
+        if (hop === MAX_REDIRECT_HOPS) {
+          return {
+            path,
+            url: currentUrl,
+            ok: false,
+            status: res.status,
+            contentType: "",
+            corsOrigin: null,
+            body: "",
+            byteLength: 0,
+            truncated: false,
+            durationMs: Date.now() - startedAt,
+            error: "Exceeded maximum redirect hops (4).",
+          };
+        }
+        let nextTarget: URL;
+        try {
+          nextTarget = new URL(location, currentUrl);
+        } catch {
+          return {
+            path,
+            url: currentUrl,
+            ok: false,
+            status: res.status,
+            contentType: "",
+            corsOrigin: null,
+            body: "",
+            byteLength: 0,
+            truncated: false,
+            durationMs: Date.now() - startedAt,
+            error: "Malformed redirect Location header.",
+          };
+        }
+        const redirectCheck = validateRedirectUrl(nextTarget);
+        if (!redirectCheck.ok) {
+          return {
+            path,
+            url: currentUrl,
+            ok: false,
+            status: 0,
+            contentType: "",
+            corsOrigin: null,
+            body: "",
+            byteLength: 0,
+            truncated: false,
+            durationMs: Date.now() - startedAt,
+            error: redirectCheck.error,
+          };
+        }
+        currentUrl = nextTarget.toString();
+        continue;
+      }
+
+      response = res;
+      break;
+    }
+
+    if (!response) {
+      return {
+        path,
+        url: initialUrl,
+        ok: false,
+        status: 0,
+        contentType: "",
+        corsOrigin: null,
+        body: "",
+        byteLength: 0,
+        truncated: false,
+        durationMs: Date.now() - startedAt,
+        error: "No HTTP response received.",
+      };
+    }
+
+    const contentType = (response.headers.get("content-type") || "").toLowerCase();
+    const corsOrigin = response.headers.get("access-control-allow-origin");
+    const bounded = await readBodyBounded(response, MAX_RESOURCE_BYTES);
+
+    return {
+      path,
+      url: currentUrl,
+      ok: response.status >= 200 && response.status < 300,
+      status: response.status,
+      contentType,
+      corsOrigin,
+      body: bounded.text,
+      byteLength: bounded.byteLength,
+      truncated: bounded.truncated,
+      durationMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const timedOut = controller.signal.aborted || msg.toLowerCase().includes("abort") || msg.toLowerCase().includes("timeout");
+    return {
+      path,
+      url: initialUrl,
+      ok: false,
+      status: 0,
+      contentType: "",
+      corsOrigin: null,
+      body: "",
+      byteLength: 0,
+      truncated: false,
+      durationMs: Date.now() - startedAt,
+      error: timedOut ? `Timed out after ${timeoutMs}ms` : msg,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchDomainResources(
+  originUrl: string,
+  fetcher: typeof fetch = fetch,
+): Promise<ResourceMap> {
+  const results = await Promise.all(
+    AUDIT_PATHS.map((path) => fetchResourceSafe(originUrl, path, fetcher)),
+  );
+  const map: ResourceMap = {};
+  for (const res of results) {
+    map[res.path] = res;
+  }
+  return map;
+}
+
+export function isHtmlPayload(body: string, contentType: string): boolean {
+  if (contentType.includes("text/html") || contentType.includes("application/xhtml+xml")) {
+    return true;
+  }
+  const sample = body.trimStart().slice(0, 512).toLowerCase();
+  return (
+    sample.startsWith("<!doctype html") ||
+    sample.startsWith("<html") ||
+    sample.includes("<head>") ||
+    sample.includes("<body")
+  );
+}
+
+type RobotsRule = { type: "allow" | "disallow"; path: string };
+
+type ParsedRobots = {
+  groups: Array<{ agents: string[]; rules: RobotsRule[] }>;
+  sitemaps: string[];
+};
+
+export function parseRobotsTxt(raw: string): ParsedRobots {
+  const lines = raw.split(/\r?\n/);
+  const groups: Array<{ agents: string[]; rules: RobotsRule[] }> = [];
+  const sitemaps: string[] = [];
+
+  let currentGroup: { agents: string[]; rules: RobotsRule[] } | null = null;
+  let lastWasAgent = false;
+
+  for (const rawLine of lines) {
+    const hashIdx = rawLine.indexOf("#");
+    const line = (hashIdx >= 0 ? rawLine.slice(0, hashIdx) : rawLine).trim();
+    if (!line) continue;
+
+    const colonIdx = line.indexOf(":");
+    if (colonIdx < 0) continue;
+
+    const field = line.slice(0, colonIdx).trim().toLowerCase();
+    const value = line.slice(colonIdx + 1).trim();
+
+    if (field === "sitemap") {
+      if (/^https?:\/\/\S+/i.test(value)) {
+        sitemaps.push(value);
+      }
+      continue;
+    }
+
+    if (field === "user-agent") {
+      const agent = value.toLowerCase();
+      if (!agent) continue;
+      if (!currentGroup || !lastWasAgent) {
+        currentGroup = { agents: [agent], rules: [] };
+        groups.push(currentGroup);
+      } else {
+        currentGroup.agents.push(agent);
+      }
+      lastWasAgent = true;
+      continue;
+    }
+
+    if (field === "allow" || field === "disallow") {
+      if (!currentGroup) {
+        currentGroup = { agents: ["*"], rules: [] };
+        groups.push(currentGroup);
+      }
+      currentGroup.rules.push({ type: field, path: value });
+      lastWasAgent = false;
+    }
+  }
+
+  return { groups, sitemaps };
+}
+
+export function isBotAllowedRoot(parsed: ParsedRobots, botName: string): boolean {
+  const target = botName.toLowerCase();
+  const specificRules: RobotsRule[] = [];
+  const wildcardRules: RobotsRule[] = [];
+
+  for (const group of parsed.groups) {
+    if (group.agents.some((a) => a === target || (a !== "*" && target.startsWith(a)))) {
+      specificRules.push(...group.rules);
+    } else if (group.agents.includes("*")) {
+      wildcardRules.push(...group.rules);
+    }
+  }
+
+  const activeRules = specificRules.length > 0 ? specificRules : wildcardRules;
+  if (activeRules.length === 0) return true;
+
+  let bestMatchLen = -1;
+  let bestDecision = true;
+
+  for (const rule of activeRules) {
+    if (!rule.path) {
+      if (rule.type === "disallow" && bestMatchLen < 0) {
+        bestDecision = true;
+      }
+      continue;
+    }
+    const cleanPattern = rule.path.replace(/\*+$/, "");
+    if ("/".startsWith(cleanPattern) || cleanPattern === "") {
+      const len = cleanPattern.length;
+      if (len > bestMatchLen || (len === bestMatchLen && rule.type === "allow")) {
+        bestMatchLen = len;
+        bestDecision = rule.type === "allow";
+      }
+    }
+  }
+
+  return bestDecision;
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function stripTags(input: string): string {
+  return decodeHtmlEntities(input.replace(/<[^>]+>/g, " "));
+}
+
+function extractMetaContent(html: string, attrName: "name" | "property", attrValue: string): string {
+  const escaped = attrValue.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const tagRegex = /<meta\b[^>]*>/gi;
+  const attrRegex = new RegExp(`\\b${attrName}\\s*=\\s*(?:"${escaped}"|'${escaped}'|${escaped})(?=\\s|>|/)`, "i");
+  const contentRegex = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
+
+  let match: RegExpExecArray | null;
+  while ((match = tagRegex.exec(html)) !== null) {
+    const tag = match[0];
+    if (attrRegex.test(tag)) {
+      const cMatch = contentRegex.exec(tag);
+      if (cMatch) {
+        return decodeHtmlEntities(cMatch[1] ?? cMatch[2] ?? cMatch[3] ?? "");
+      }
+    }
+  }
+  return "";
+}
+
+function extractCanonicalHref(html: string): string | null {
+  const linkRegex = /<link\b[^>]*>/gi;
+  const relCanonical = /\brel\s*=\s*(?:"[^"]*\bcanonical\b[^"]*"|'[^']*\bcanonical\b[^']*'|canonical)(?=\s|>|\/)/i;
+  const hrefRegex = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
+
+  let match: RegExpExecArray | null;
+  while ((match = linkRegex.exec(html)) !== null) {
+    const tag = match[0];
+    if (relCanonical.test(tag)) {
+      const hMatch = hrefRegex.exec(tag);
+      if (hMatch) {
+        const href = (hMatch[1] ?? hMatch[2] ?? hMatch[3] ?? "").trim();
+        if (href) return href;
+      }
+    }
+  }
+  return null;
+}
+
+function extractVisibleText(html: string): string {
+  const cleaned = html
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, " ")
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<template\b[^>]*>[\s\S]*?<\/template>/gi, " ")
+    .replace(/<[^>]+>/g, " ");
+  return decodeHtmlEntities(cleaned);
+}
+
+function collectJsonLdTypes(node: unknown, out: Set<string>): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectJsonLdTypes(item, out);
+    return;
+  }
+  const obj = node as Record<string, unknown>;
+  const rawType = obj["@type"];
+  if (typeof rawType === "string" && rawType.trim()) {
+    out.add(rawType.trim());
+  } else if (Array.isArray(rawType)) {
+    for (const t of rawType) {
+      if (typeof t === "string" && t.trim()) out.add(t.trim());
+    }
+  }
+  if (Array.isArray(obj["@graph"])) {
+    collectJsonLdTypes(obj["@graph"], out);
+  }
+}
+
+export function extractDomainSignals(
+  domain: string,
+  originUrl: string,
+  resources: ResourceMap,
+): ExtractedDomainSignals {
+  const home = resources["/"];
+  const html = home && home.ok ? home.body : "";
+
+  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  const title = titleMatch ? stripTags(titleMatch[1]) : "";
+  const description =
+    extractMetaContent(html, "name", "description") ||
+    extractMetaContent(html, "property", "og:description");
+
+  const h1Matches = [...html.matchAll(/<h1\b[^>]*>([\s\S]*?)<\/h1>/gi)]
+    .map((m) => stripTags(m[1]))
+    .filter((t) => t.length > 0);
+  const h1 = h1Matches[0] || "";
+
+  const headings = [...html.matchAll(/<h[23]\b[^>]*>([\s\S]*?)<\/h[23]>/gi)]
+    .map((m) => stripTags(m[1]))
+    .filter((t) => t.length >= 3 && t.length <= 120)
+    .slice(0, 16);
+
+  const canonicalUrl = extractCanonicalHref(html);
+
+  const navLinks: ExtractedLink[] = [];
+  const seenUrls = new Set<string>();
+  const anchorRegex = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a>/gi;
+  let aMatch: RegExpExecArray | null;
+  while ((aMatch = anchorRegex.exec(html)) !== null && navLinks.length < 18) {
+    const rawHref = (aMatch[1] ?? aMatch[2] ?? "").trim();
+    const label = stripTags(aMatch[3]);
+    if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("javascript:") || rawHref.startsWith("mailto:")) {
+      continue;
+    }
+    if (label.length < 2 || label.length > 70) continue;
+    try {
+      const resolved = new URL(rawHref, originUrl);
+      if (resolved.hostname === domain || resolved.hostname.endsWith(`.${domain}`)) {
+        resolved.hash = "";
+        const cleanUrl = resolved.toString();
+        if (!seenUrls.has(cleanUrl)) {
+          seenUrls.add(cleanUrl);
+          navLinks.push({ label, url: cleanUrl });
+        }
+      }
+    } catch {
+      // ignore invalid anchor
+    }
+  }
+
+  const sitemapRes = resources["/sitemap.xml"];
+  const sitemapUrls: string[] = [];
+  if (sitemapRes && sitemapRes.ok && !isHtmlPayload(sitemapRes.body, sitemapRes.contentType)) {
+    for (const locMatch of sitemapRes.body.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)) {
+      const loc = decodeHtmlEntities(locMatch[1]);
+      if (/^https?:\/\//i.test(loc) && !sitemapUrls.includes(loc)) {
+        sitemapUrls.push(loc);
+        if (sitemapUrls.length >= 16) break;
+      }
+    }
+  }
+
+  const openApiOperations: OpenApiOperation[] = [];
+  const openApiRes = resources["/openapi.json"];
+  if (openApiRes && openApiRes.ok && !isHtmlPayload(openApiRes.body, openApiRes.contentType)) {
+    try {
+      const parsed = JSON.parse(openApiRes.body) as Record<string, unknown>;
+      const paths = parsed.paths;
+      if (paths && typeof paths === "object") {
+        for (const [routePath, methodsObj] of Object.entries(paths as Record<string, unknown>)) {
+          if (!methodsObj || typeof methodsObj !== "object") continue;
+          for (const method of ["get", "post", "put", "patch", "delete"]) {
+            const op = (methodsObj as Record<string, unknown>)[method];
+            if (op && typeof op === "object") {
+              const opRec = op as Record<string, unknown>;
+              const summary =
+                (typeof opRec.summary === "string" && opRec.summary.trim()) ||
+                (typeof opRec.description === "string" && opRec.description.trim().slice(0, 120)) ||
+                (typeof opRec.operationId === "string" && opRec.operationId.trim()) ||
+                "";
+              openApiOperations.push({
+                path: routePath,
+                method: method.toUpperCase(),
+                summary,
+              });
+              if (openApiOperations.length >= 12) break;
+            }
+          }
+          if (openApiOperations.length >= 12) break;
+        }
+      }
+    } catch {
+      // invalid JSON handled in rules
+    }
+  }
+
+  const jsonLdTypesSet = new Set<string>();
+  for (const ldMatch of html.matchAll(/<script\b[^>]*type\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json')[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const parsed = JSON.parse(ldMatch[1].trim());
+      collectJsonLdTypes(parsed, jsonLdTypesSet);
+    } catch {
+      // handled in AR-17
+    }
+  }
+
+  let supportContact: string | null = null;
+  const mailtoMatch = /mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i.exec(html);
+  if (mailtoMatch) {
+    supportContact = mailtoMatch[1];
+  } else {
+    const contactLink = navLinks.find((l) => /support|contact|help|security|docs/i.test(l.url) || /support|contact|help|docs/i.test(l.label));
+    if (contactLink) supportContact = contactLink.url;
+  }
+
+  return {
+    title,
+    description,
+    h1,
+    headings,
+    canonicalUrl,
+    sitemapUrls,
+    navLinks,
+    openApiOperations,
+    supportContact,
+    jsonLdTypes: [...jsonLdTypesSet],
+  };
+}
+
+export function evaluateDomainResources(
+  domain: string,
+  originUrl: string,
+  resources: ResourceMap,
+  auditedAt: string = new Date().toISOString(),
+): AuditReport {
+  const rules: RuleResult[] = [];
+  const home = resources["/"];
+  const robotsRes = resources["/robots.txt"];
+  const sitemapRes = resources["/sitemap.xml"];
+  const llmsRes = resources["/llms.txt"];
+  const mcpRes = resources["/.well-known/mcp.json"];
+  const openApiRes = resources["/openapi.json"];
+
+  const signals = extractDomainSignals(domain, originUrl, resources);
+
+  // =========================================================================
+  // PILLAR 1: AI Crawler Access (20 pts, AR-01..05)
+  // =========================================================================
+  const robotsValidPlain =
+    Boolean(robotsRes && robotsRes.ok && robotsRes.byteLength > 0 && !isHtmlPayload(robotsRes.body, robotsRes.contentType));
+  const robotsMissing404 = Boolean(robotsRes && robotsRes.status === 404);
+  const parsedRobots = robotsValidPlain && robotsRes ? parseRobotsTxt(robotsRes.body) : { groups: [], sitemaps: [] };
+
+  // AR-01 (4 pts): robots.txt reachable
+  if (robotsValidPlain && robotsRes) {
+    rules.push({
+      id: "AR-01",
+      pillar: "crawler",
+      title: "robots.txt Reachable & Valid Plaintext",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `GET /robots.txt returned HTTP 200 (${robotsRes.byteLength} bytes, ${robotsRes.contentType || "text/plain"}).`,
+      fix: "Keep /robots.txt publicly cached as text/plain with explicit AI crawler directives.",
+    });
+  } else if (robotsMissing404) {
+    rules.push({
+      id: "AR-01",
+      pillar: "crawler",
+      title: "robots.txt Reachable & Valid Plaintext",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: "GET /robots.txt returned HTTP 404 (implicit allow, no explicit AI crawler policy).",
+      fix: "Publish /robots.txt with explicit User-agent allow rules for GPTBot, OAI-SearchBot, ClaudeBot, and PerplexityBot.",
+    });
+  } else {
+    const reason = robotsRes?.error
+      ? robotsRes.error
+      : robotsRes && isHtmlPayload(robotsRes.body, robotsRes.contentType)
+        ? `HTML soft-fallback returned (HTTP ${robotsRes.status})`
+        : `HTTP ${robotsRes?.status ?? 0}`;
+    rules.push({
+      id: "AR-01",
+      pillar: "crawler",
+      title: "robots.txt Reachable & Valid Plaintext",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: `GET /robots.txt failed validation: ${reason}.`,
+      fix: "Serve a static text/plain /robots.txt returning HTTP 200 without HTML SPA fallback routing.",
+    });
+  }
+
+  // AR-02 (4 pts): GPTBot & OAI-SearchBot
+  if (robotsValidPlain) {
+    const gptAllowed = isBotAllowedRoot(parsedRobots, "GPTBot");
+    const oaiAllowed = isBotAllowedRoot(parsedRobots, "OAI-SearchBot");
+    if (gptAllowed && oaiAllowed) {
+      rules.push({
+        id: "AR-02",
+        pillar: "crawler",
+        title: "OpenAI Crawlers Permitted (GPTBot & OAI-SearchBot)",
+        status: "pass",
+        pointsEarned: 4,
+        maxPoints: 4,
+        evidence: "Both GPTBot and OAI-SearchBot are permitted to crawl / in robots.txt.",
+        fix: "No change required; OpenAI indexing and search retrieval crawlers are permitted.",
+      });
+    } else if (gptAllowed || oaiAllowed) {
+      rules.push({
+        id: "AR-02",
+        pillar: "crawler",
+        title: "OpenAI Crawlers Permitted (GPTBot & OAI-SearchBot)",
+        status: "warn",
+        pointsEarned: 2,
+        maxPoints: 4,
+        evidence: `Partial OpenAI access: GPTBot=${gptAllowed ? "Allow" : "Disallow"}, OAI-SearchBot=${oaiAllowed ? "Allow" : "Disallow"}.`,
+        fix: "Allow at least OAI-SearchBot and GPTBot on public product and documentation routes in /robots.txt.",
+      });
+    } else {
+      rules.push({
+        id: "AR-02",
+        pillar: "crawler",
+        title: "OpenAI Crawlers Permitted (GPTBot & OAI-SearchBot)",
+        status: "fail",
+        pointsEarned: 0,
+        maxPoints: 4,
+        evidence: "Both GPTBot and OAI-SearchBot are blocked via Disallow: / in robots.txt.",
+        fix: "Add `User-agent: OAI-SearchBot` and `User-agent: GPTBot` with `Allow: /` so ChatGPT Search can cite your domain.",
+      });
+    }
+  } else if (robotsMissing404 && home?.ok) {
+    rules.push({
+      id: "AR-02",
+      pillar: "crawler",
+      title: "OpenAI Crawlers Permitted (GPTBot & OAI-SearchBot)",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: "Implicitly allowed via 404 /robots.txt, without explicit GPTBot/OAI-SearchBot directives.",
+      fix: "Declare explicit `User-agent: GPTBot` and `User-agent: OAI-SearchBot` `Allow: /` rules in /robots.txt.",
+    });
+  } else {
+    rules.push({
+      id: "AR-02",
+      pillar: "crawler",
+      title: "OpenAI Crawlers Permitted (GPTBot & OAI-SearchBot)",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "Unable to verify OpenAI crawler permissions because /robots.txt or origin failed.",
+      fix: "Serve a valid /robots.txt explicitly allowing GPTBot and OAI-SearchBot.",
+    });
+  }
+
+  // AR-03 (4 pts): ClaudeBot
+  if (robotsValidPlain) {
+    const claudeAllowed = isBotAllowedRoot(parsedRobots, "ClaudeBot") && isBotAllowedRoot(parsedRobots, "anthropic-ai");
+    const claudePrimary = isBotAllowedRoot(parsedRobots, "ClaudeBot");
+    if (claudeAllowed) {
+      rules.push({
+        id: "AR-03",
+        pillar: "crawler",
+        title: "Anthropic Crawler Permitted (ClaudeBot)",
+        status: "pass",
+        pointsEarned: 4,
+        maxPoints: 4,
+        evidence: "ClaudeBot is permitted to crawl public paths in robots.txt.",
+        fix: "No change required; Anthropic ClaudeBot retrieval is permitted.",
+      });
+    } else if (claudePrimary) {
+      rules.push({
+        id: "AR-03",
+        pillar: "crawler",
+        title: "Anthropic Crawler Permitted (ClaudeBot)",
+        status: "warn",
+        pointsEarned: 2,
+        maxPoints: 4,
+        evidence: "ClaudeBot is allowed, while anthropic-ai user-agent is restricted.",
+        fix: "Align ClaudeBot and Claude-SearchBot rules in /robots.txt for consistent citation coverage.",
+      });
+    } else {
+      rules.push({
+        id: "AR-03",
+        pillar: "crawler",
+        title: "Anthropic Crawler Permitted (ClaudeBot)",
+        status: "fail",
+        pointsEarned: 0,
+        maxPoints: 4,
+        evidence: "ClaudeBot is explicitly blocked by Disallow: / in robots.txt.",
+        fix: "Add `User-agent: ClaudeBot` with `Allow: /` in /robots.txt so Claude web search can index your docs.",
+      });
+    }
+  } else if (robotsMissing404 && home?.ok) {
+    rules.push({
+      id: "AR-03",
+      pillar: "crawler",
+      title: "Anthropic Crawler Permitted (ClaudeBot)",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: "Implicitly allowed via 404 /robots.txt without explicit ClaudeBot directive.",
+      fix: "Publish /robots.txt with an explicit `User-agent: ClaudeBot` `Allow: /` rule.",
+    });
+  } else {
+    rules.push({
+      id: "AR-03",
+      pillar: "crawler",
+      title: "Anthropic Crawler Permitted (ClaudeBot)",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "Unable to verify ClaudeBot access due to unreachable or invalid /robots.txt.",
+      fix: "Serve a valid /robots.txt permitting ClaudeBot on public marketing and documentation pages.",
+    });
+  }
+
+  // AR-04 (4 pts): PerplexityBot & Google-Extended
+  if (robotsValidPlain) {
+    const pplxAllowed = isBotAllowedRoot(parsedRobots, "PerplexityBot");
+    const googleExtAllowed = isBotAllowedRoot(parsedRobots, "Google-Extended");
+    if (pplxAllowed && googleExtAllowed) {
+      rules.push({
+        id: "AR-04",
+        pillar: "crawler",
+        title: "Answer Engines Permitted (PerplexityBot & Google-Extended)",
+        status: "pass",
+        pointsEarned: 4,
+        maxPoints: 4,
+        evidence: "PerplexityBot and Google-Extended are both permitted in robots.txt.",
+        fix: "No change required; Perplexity and Gemini answer-engine agents can index public pages.",
+      });
+    } else if (pplxAllowed || googleExtAllowed) {
+      rules.push({
+        id: "AR-04",
+        pillar: "crawler",
+        title: "Answer Engines Permitted (PerplexityBot & Google-Extended)",
+        status: "warn",
+        pointsEarned: 2,
+        maxPoints: 4,
+        evidence: `Partial answer-engine access: PerplexityBot=${pplxAllowed ? "Allow" : "Disallow"}, Google-Extended=${googleExtAllowed ? "Allow" : "Disallow"}.`,
+        fix: "Permit both PerplexityBot and Google-Extended on public routes in /robots.txt.",
+      });
+    } else {
+      rules.push({
+        id: "AR-04",
+        pillar: "crawler",
+        title: "Answer Engines Permitted (PerplexityBot & Google-Extended)",
+        status: "fail",
+        pointsEarned: 0,
+        maxPoints: 4,
+        evidence: "Both PerplexityBot and Google-Extended are disallowed on /.",
+        fix: "Allow PerplexityBot and Google-Extended in /robots.txt so AI answer engines can surface your product.",
+      });
+    }
+  } else if (robotsMissing404 && home?.ok) {
+    rules.push({
+      id: "AR-04",
+      pillar: "crawler",
+      title: "Answer Engines Permitted (PerplexityBot & Google-Extended)",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: "Implicitly allowed via missing /robots.txt without explicit PerplexityBot/Google-Extended policy.",
+      fix: "Add explicit `Allow: /` directives for PerplexityBot and Google-Extended in /robots.txt.",
+    });
+  } else {
+    rules.push({
+      id: "AR-04",
+      pillar: "crawler",
+      title: "Answer Engines Permitted (PerplexityBot & Google-Extended)",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "Unable to verify PerplexityBot and Google-Extended permissions.",
+      fix: "Publish a valid /robots.txt allowing PerplexityBot and Google-Extended.",
+    });
+  }
+
+  // AR-05 (4 pts): Declares Sitemap: URL in robots.txt
+  const sitemapXmlValid = Boolean(
+    sitemapRes &&
+      sitemapRes.ok &&
+      !isHtmlPayload(sitemapRes.body, sitemapRes.contentType) &&
+      (/<urlset\b/i.test(sitemapRes.body) || /<sitemapindex\b/i.test(sitemapRes.body)),
+  );
+  if (parsedRobots.sitemaps.length > 0) {
+    rules.push({
+      id: "AR-05",
+      pillar: "crawler",
+      title: "Sitemap URL Declared in robots.txt",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Declared ${parsedRobots.sitemaps.length} Sitemap directive(s): ${parsedRobots.sitemaps[0]}.`,
+      fix: "No change required; crawlers can discover your canonical URL index directly from /robots.txt.",
+    });
+  } else if (sitemapXmlValid) {
+    rules.push({
+      id: "AR-05",
+      pillar: "crawler",
+      title: "Sitemap URL Declared in robots.txt",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: "/sitemap.xml is reachable, but no `Sitemap:` directive is declared inside /robots.txt.",
+      fix: `Append \`Sitemap: ${originUrl}/sitemap.xml\` to /robots.txt so AI agents discover all URLs immediately.`,
+    });
+  } else {
+    rules.push({
+      id: "AR-05",
+      pillar: "crawler",
+      title: "Sitemap URL Declared in robots.txt",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "No `Sitemap:` URL declared in /robots.txt and /sitemap.xml was not found.",
+      fix: `Publish an XML sitemap and add \`Sitemap: ${originUrl}/sitemap.xml\` to /robots.txt.`,
+    });
+  }
+
+  // =========================================================================
+  // PILLAR 2: SSR & Content Signal (20 pts, AR-06..10)
+  // =========================================================================
+  const homeHtml = home && home.ok ? home.body : "";
+  const homeIsHtml = Boolean(home && home.ok && home.byteLength > 0 && isHtmlPayload(home.body, home.contentType));
+
+  // AR-06 (4 pts): Initial HTML 200 OK
+  if (homeIsHtml && home) {
+    rules.push({
+      id: "AR-06",
+      pillar: "ssr",
+      title: "Initial HTML Document HTTP 200 OK",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `GET / returned HTTP 200 (${home.byteLength} bytes in ${home.durationMs}ms, ${home.contentType || "text/html"}).`,
+      fix: "No change required; root HTML document responds cleanly without JS challenge blocks.",
+    });
+  } else if (home && home.ok && home.byteLength > 0) {
+    rules.push({
+      id: "AR-06",
+      pillar: "ssr",
+      title: "Initial HTML Document HTTP 200 OK",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `GET / returned HTTP 200 (${home.byteLength} bytes) with non-HTML content-type "${home.contentType}".`,
+      fix: "Serve root / with Content-Type: text/html; charset=utf-8.",
+    });
+  } else {
+    rules.push({
+      id: "AR-06",
+      pillar: "ssr",
+      title: "Initial HTML Document HTTP 200 OK",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: `GET / failed: ${home?.error ? home.error : `HTTP ${home?.status ?? 0}`}.`,
+      fix: "Ensure GET / returns HTTP 200 server-rendered HTML to unauthenticated HTTP clients without bot-wall challenges.",
+    });
+  }
+
+  // AR-07 (4 pts): Visible text-to-HTML ratio >= 8%
+  const visibleText = homeHtml ? extractVisibleText(homeHtml) : "";
+  const visibleBytes = new TextEncoder().encode(visibleText).byteLength;
+  const rawHtmlBytes = home?.byteLength || 0;
+  const textRatio = rawHtmlBytes > 0 ? visibleBytes / rawHtmlBytes : 0;
+  const pctStr = `${(textRatio * 100).toFixed(1)}%`;
+
+  if (homeIsHtml && textRatio >= 0.08 && visibleText.length >= 140) {
+    rules.push({
+      id: "AR-07",
+      pillar: "ssr",
+      title: "SSR Visible Text-to-HTML Ratio (>= 8%)",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Measured ${pctStr} visible text-to-HTML ratio (${visibleBytes} visible text bytes / ${rawHtmlBytes} HTML bytes).`,
+      fix: "No change required; non-JS HTTP agents receive dense server-rendered copy.",
+    });
+  } else if (homeIsHtml && ((textRatio >= 0.03 && visibleText.length >= 250) || visibleText.length >= 900)) {
+    rules.push({
+      id: "AR-07",
+      pillar: "ssr",
+      title: "SSR Visible Text-to-HTML Ratio (>= 8%)",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `SSR text detected (${visibleBytes} bytes), but inline script/CSS overhead diluted ratio to ${pctStr} (< 8.0% target).`,
+      fix: "Externalize large inline CSS/hydration bundles or expose /llms.txt so agents avoid parsing heavy HTML.",
+    });
+  } else {
+    rules.push({
+      id: "AR-07",
+      pillar: "ssr",
+      title: "SSR Visible Text-to-HTML Ratio (>= 8%)",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: homeIsHtml
+        ? `Low SSR content signal: ${pctStr} (${visibleBytes} text bytes / ${rawHtmlBytes} HTML bytes — empty CSR shell risk).`
+        : "No server-rendered HTML body available to extract visible text.",
+      fix: "Pre-render core product copy on the server (>= 8% visible text-to-HTML) instead of shipping an empty client-side SPA shell.",
+    });
+  }
+
+  // AR-08 (4 pts): <title> & <meta name="description">
+  const metaDesc = extractMetaContent(homeHtml, "name", "description");
+  if (signals.title.length >= 6 && metaDesc.length >= 25) {
+    rules.push({
+      id: "AR-08",
+      pillar: "ssr",
+      title: "Document <title> & Meta Description",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Title (${signals.title.length} chars): "${signals.title.slice(0, 64)}" + meta description (${metaDesc.length} chars).`,
+      fix: "No change required; title and summary description are immediately parseable.",
+    });
+  } else if (signals.title.length >= 3 || metaDesc.length >= 15) {
+    rules.push({
+      id: "AR-08",
+      pillar: "ssr",
+      title: "Document <title> & Meta Description",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `Incomplete metadata: title=${signals.title.length} chars, meta[name=description]=${metaDesc.length} chars.`,
+      fix: "Include both a descriptive <title> (15–70 chars) and <meta name=\"description\"> (50–160 chars) in SSR <head>.",
+    });
+  } else {
+    rules.push({
+      id: "AR-08",
+      pillar: "ssr",
+      title: "Document <title> & Meta Description",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "Missing <title> and <meta name=\"description\"> in initial server HTML.",
+      fix: "Render <title> and <meta name=\"description\"> server-side in <head> before client hydration.",
+    });
+  }
+
+  // AR-09 (4 pts): Single semantic <h1> + <main>/<article>
+  const h1Count = [...homeHtml.matchAll(/<h1\b[^>]*>[\s\S]*?<\/h1>/gi)].length;
+  const hasMainOrArticle = /<(?:main|article)\b/i.test(homeHtml);
+  if (h1Count === 1 && signals.h1.length > 0 && hasMainOrArticle) {
+    rules.push({
+      id: "AR-09",
+      pillar: "ssr",
+      title: "Single Semantic <h1> & <main>/<article> Landmark",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Found 1 semantic <h1> ("${signals.h1.slice(0, 56)}") inside a <main>/<article> document landmark.`,
+      fix: "No change required; primary topic hierarchy and content landmark are unambiguous.",
+    });
+  } else if ((h1Count >= 1 && signals.h1.length > 0) || hasMainOrArticle) {
+    rules.push({
+      id: "AR-09",
+      pillar: "ssr",
+      title: "Single Semantic <h1> & <main>/<article> Landmark",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `Detected ${h1Count} <h1> element(s) and ${hasMainOrArticle ? "present" : "missing"} <main>/<article> landmark.`,
+      fix: "Wrap primary page copy in a <main> or <article> element containing exactly one top-level <h1>.",
+    });
+  } else {
+    rules.push({
+      id: "AR-09",
+      pillar: "ssr",
+      title: "Single Semantic <h1> & <main>/<article> Landmark",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "Neither semantic <h1> nor <main>/<article> landmark found in initial HTML.",
+      fix: "Add a server-rendered <main> container and a single descriptive <h1> heading.",
+    });
+  }
+
+  // AR-10 (4 pts): <link rel="canonical">
+  if (signals.canonicalUrl && /^https?:\/\//i.test(signals.canonicalUrl)) {
+    rules.push({
+      id: "AR-10",
+      pillar: "ssr",
+      title: "Canonical URL Link (<link rel=\"canonical\">)",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Declared absolute canonical URL: ${signals.canonicalUrl}.`,
+      fix: "No change required; citation agents can deduplicate URL variants cleanly.",
+    });
+  } else if (signals.canonicalUrl) {
+    rules.push({
+      id: "AR-10",
+      pillar: "ssr",
+      title: "Canonical URL Link (<link rel=\"canonical\">)",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `Relative canonical href detected ("${signals.canonicalUrl}").`,
+      fix: `Use an absolute HTTPS URL (<link rel="canonical" href="${originUrl}/">) in <head>.`,
+    });
+  } else {
+    rules.push({
+      id: "AR-10",
+      pillar: "ssr",
+      title: "Canonical URL Link (<link rel=\"canonical\">)",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "No <link rel=\"canonical\"> tag found in initial HTML.",
+      fix: `Add <link rel="canonical" href="${originUrl}/"> to <head> to anchor agent citations.`,
+    });
+  }
+
+  // =========================================================================
+  // PILLAR 3: llms.txt Standard (25 pts, AR-11..16)
+  // =========================================================================
+  const llmsBody = llmsRes?.body ?? "";
+  const llmsIsHtml = Boolean(llmsRes && isHtmlPayload(llmsBody, llmsRes.contentType));
+  const llmsValid = Boolean(llmsRes && llmsRes.ok && llmsRes.byteLength >= 32 && !llmsIsHtml);
+  const llmsProperMime = Boolean(
+    llmsValid &&
+      llmsRes &&
+      (llmsRes.contentType.includes("text/plain") || llmsRes.contentType.includes("text/markdown")),
+  );
+
+  // AR-11 (5 pts): /llms.txt HTTP 200 text/plain or text/markdown (not HTML soft-404)
+  if (llmsProperMime && llmsRes) {
+    rules.push({
+      id: "AR-11",
+      pillar: "llms_txt",
+      title: "/llms.txt Reachable as Plaintext/Markdown (No HTML Soft-404)",
+      status: "pass",
+      pointsEarned: 5,
+      maxPoints: 5,
+      evidence: `GET /llms.txt returned HTTP 200 (${llmsRes.byteLength} bytes, ${llmsRes.contentType}).`,
+      fix: "No change required; /llms.txt serves clean markdown/plaintext.",
+    });
+  } else if (llmsValid && llmsRes) {
+    rules.push({
+      id: "AR-11",
+      pillar: "llms_txt",
+      title: "/llms.txt Reachable as Plaintext/Markdown (No HTML Soft-404)",
+      status: "warn",
+      pointsEarned: 3,
+      maxPoints: 5,
+      evidence: `GET /llms.txt returned HTTP 200 non-HTML body with Content-Type "${llmsRes.contentType || "unspecified"}".`,
+      fix: "Serve /llms.txt with `Content-Type: text/markdown; charset=utf-8` or `text/plain; charset=utf-8`.",
+    });
+  } else {
+    const why = llmsRes
+      ? llmsRes.ok && llmsIsHtml
+        ? "returned an HTML document (SPA soft-404 fallback) instead of Markdown"
+        : llmsRes.error || `returned HTTP ${llmsRes.status}`
+      : "was not fetched";
+    rules.push({
+      id: "AR-11",
+      pillar: "llms_txt",
+      title: "/llms.txt Reachable as Plaintext/Markdown (No HTML Soft-404)",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 5,
+      evidence: `GET /llms.txt ${why}.`,
+      fix: "Publish a spec-compliant /llms.txt at the domain root returning HTTP 200 text/markdown.",
+    });
+  }
+
+  const llmsLines = llmsValid ? llmsBody.replace(/^\uFEFF/, "").split(/\r?\n/) : [];
+  const nonEmptyLlmsLines = llmsLines.map((l) => l.trim()).filter((l) => l.length > 0);
+  const firstLlmsLine = nonEmptyLlmsLines[0] ?? "";
+
+  // AR-12 (4 pts): Starts with `# Title`
+  if (llmsValid && /^#\s+\S+/.test(firstLlmsLine)) {
+    rules.push({
+      id: "AR-12",
+      pillar: "llms_txt",
+      title: "llms.txt Starts with H1 `# Title`",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `First non-empty line declares H1 title: "${firstLlmsLine.slice(0, 72)}".`,
+      fix: "No change required; llms.txt opens with the required H1 project title.",
+    });
+  } else if (llmsValid && nonEmptyLlmsLines.slice(0, 8).some((l) => /^#\s+\S+/.test(l))) {
+    rules.push({
+      id: "AR-12",
+      pillar: "llms_txt",
+      title: "llms.txt Starts with H1 `# Title`",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: "Found `# Title` header, but preceded by non-standard preamble lines.",
+      fix: "Start /llms.txt directly with `# Your Product Name` on line 1 per llmstxt.org spec.",
+    });
+  } else {
+    rules.push({
+      id: "AR-12",
+      pillar: "llms_txt",
+      title: "llms.txt Starts with H1 `# Title`",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: llmsValid ? "No top-level `# Title` H1 found at start of /llms.txt." : "Requires valid /llms.txt document.",
+      fix: "Place `# Product or Organization Name` on the first line of /llms.txt.",
+    });
+  }
+
+  // AR-13 (4 pts): Includes `> Summary` blockquote
+  const blockquoteLine = llmsValid ? nonEmptyLlmsLines.find((l) => /^>\s+\S+/.test(l)) : undefined;
+  if (blockquoteLine && blockquoteLine.length >= 16) {
+    rules.push({
+      id: "AR-13",
+      pillar: "llms_txt",
+      title: "llms.txt Includes `> Summary` Blockquote",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Found concise summary blockquote: "${blockquoteLine.slice(0, 80)}".`,
+      fix: "No change required; executive blockquote summary is present.",
+    });
+  } else if (blockquoteLine) {
+    rules.push({
+      id: "AR-13",
+      pillar: "llms_txt",
+      title: "llms.txt Includes `> Summary` Blockquote",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `Blockquote present ("${blockquoteLine}"), but shorter than 16 characters.`,
+      fix: "Provide a 1–2 sentence `> Summary` blockquote immediately below `# Title` explaining core capabilities.",
+    });
+  } else {
+    rules.push({
+      id: "AR-13",
+      pillar: "llms_txt",
+      title: "llms.txt Includes `> Summary` Blockquote",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: llmsValid ? "No `> Summary` markdown blockquote found in /llms.txt." : "Requires valid /llms.txt document.",
+      fix: "Add a `> Concise summary of your product, audience, and primary APIs` blockquote right below `# Title`.",
+    });
+  }
+
+  // AR-14 (4 pts): Contains `## Section` headings
+  const h2Headings = llmsValid ? nonEmptyLlmsLines.filter((l) => /^##\s+\S+/.test(l)) : [];
+  if (h2Headings.length >= 2) {
+    rules.push({
+      id: "AR-14",
+      pillar: "llms_txt",
+      title: "llms.txt Organizes Resources Under `## Section` Headings",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Found ${h2Headings.length} H2 sections (${h2Headings.slice(0, 3).join(", ")}).`,
+      fix: "No change required; resources are grouped into semantic H2 sections.",
+    });
+  } else if (h2Headings.length === 1) {
+    rules.push({
+      id: "AR-14",
+      pillar: "llms_txt",
+      title: "llms.txt Organizes Resources Under `## Section` Headings",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `Only 1 H2 section found (${h2Headings[0]}).`,
+      fix: "Group links into at least 2 semantic `## Section` headings (e.g. `## Documentation`, `## API & MCP`).",
+    });
+  } else {
+    rules.push({
+      id: "AR-14",
+      pillar: "llms_txt",
+      title: "llms.txt Organizes Resources Under `## Section` Headings",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: llmsValid ? "No `## Section` H2 headings found in /llms.txt." : "Requires valid /llms.txt document.",
+      fix: "Add `## Documentation`, `## Product Capabilities`, and `## Optional` H2 sections to /llms.txt.",
+    });
+  }
+
+  // AR-15 (4 pts): Valid Markdown `[Label](https://...)` links
+  const mdLinks = llmsValid ? [...llmsBody.matchAll(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g)] : [];
+  if (mdLinks.length >= 3) {
+    rules.push({
+      id: "AR-15",
+      pillar: "llms_txt",
+      title: "llms.txt Contains Absolute Markdown Resource Links",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Verified ${mdLinks.length} absolute Markdown links (e.g. [${mdLinks[0][1].slice(0, 28)}](${mdLinks[0][2]})).`,
+      fix: "No change required; agents can traverse cited deep links directly.",
+    });
+  } else if (mdLinks.length >= 1) {
+    rules.push({
+      id: "AR-15",
+      pillar: "llms_txt",
+      title: "llms.txt Contains Absolute Markdown Resource Links",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `Found ${mdLinks.length} absolute Markdown link(s); 3+ recommended for comprehensive agent navigation.`,
+      fix: "Include at least 3 annotated `- [Page Title](https://...): Summary` links in /llms.txt.",
+    });
+  } else {
+    rules.push({
+      id: "AR-15",
+      pillar: "llms_txt",
+      title: "llms.txt Contains Absolute Markdown Resource Links",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: llmsValid ? "No absolute `[Label](https://...)` Markdown links found." : "Requires valid /llms.txt document.",
+      fix: "Format every resource item in /llms.txt as `- [Title](https://yourdomain.com/path): Concise description`.",
+    });
+  }
+
+  // AR-16 (4 pts): Size < 32 KB
+  if (llmsValid && llmsRes && !llmsRes.truncated && llmsRes.byteLength < 32 * 1024) {
+    rules.push({
+      id: "AR-16",
+      pillar: "llms_txt",
+      title: "llms.txt Fits Compact Agent Context Budget (< 32 KB)",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `/llms.txt size is ${(llmsRes.byteLength / 1024).toFixed(1)} KB (well within 32.0 KB context budget).`,
+      fix: "No change required; index fits single-turn LLM retrieval budgets without truncation.",
+    });
+  } else if (llmsValid && llmsRes && !llmsRes.truncated && llmsRes.byteLength <= 64 * 1024) {
+    rules.push({
+      id: "AR-16",
+      pillar: "llms_txt",
+      title: "llms.txt Fits Compact Agent Context Budget (< 32 KB)",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `/llms.txt is ${(llmsRes.byteLength / 1024).toFixed(1)} KB (exceeds 32 KB compact index target).`,
+      fix: "Keep /llms.txt under 32 KB as a curated link index and move full prose dumps to /llms-full.txt.",
+    });
+  } else {
+    rules.push({
+      id: "AR-16",
+      pillar: "llms_txt",
+      title: "llms.txt Fits Compact Agent Context Budget (< 32 KB)",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: llmsValid && llmsRes
+        ? `/llms.txt is ${(llmsRes.byteLength / 1024).toFixed(1)} KB${llmsRes.truncated ? "+" : ""} (exceeds agent index cap).`
+        : "Requires valid /llms.txt document.",
+      fix: "Publish a concise < 32 KB /llms.txt index summarizing primary product and API URLs.",
+    });
+  }
+
+  // =========================================================================
+  // PILLAR 4: Structured Entity & API Metadata (15 pts, AR-17..20)
+  // =========================================================================
+  const ldMatches = [...homeHtml.matchAll(/<script\b[^>]*type\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json')[^>]*>([\s\S]*?)<\/script>/gi)];
+  let validJsonLdCount = 0;
+  for (const m of ldMatches) {
+    try {
+      const parsed = JSON.parse(m[1].trim());
+      if (parsed && typeof parsed === "object") validJsonLdCount++;
+    } catch {
+      // malformed block
+    }
+  }
+
+  // AR-17 (4 pts): Valid JSON-LD
+  if (validJsonLdCount > 0) {
+    rules.push({
+      id: "AR-17",
+      pillar: "structured",
+      title: "Valid JSON-LD Structured Data (<script type=\"application/ld+json\">)",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Parsed ${validJsonLdCount} valid JSON-LD block(s) in root HTML.`,
+      fix: "No change required; JSON-LD entity graph parses cleanly.",
+    });
+  } else if (ldMatches.length > 0) {
+    rules.push({
+      id: "AR-17",
+      pillar: "structured",
+      title: "Valid JSON-LD Structured Data (<script type=\"application/ld+json\">)",
+      status: "warn",
+      pointsEarned: 1,
+      maxPoints: 4,
+      evidence: `Found ${ldMatches.length} JSON-LD <script> block(s), but JSON.parse() failed due to syntax errors.`,
+      fix: "Validate <script type=\"application/ld+json\"> blocks with strict JSON.stringify() serialization.",
+    });
+  } else {
+    rules.push({
+      id: "AR-17",
+      pillar: "structured",
+      title: "Valid JSON-LD Structured Data (<script type=\"application/ld+json\">)",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "No <script type=\"application/ld+json\"> structured data found on /.",
+      fix: "Embed a Schema.org JSON-LD script block declaring your Organization and SoftwareApplication metadata.",
+    });
+  }
+
+  // AR-18 (4 pts): Typed entity (Organization / SoftwareApplication / Product / WebSite)
+  const targetEntityTypes = new Set([
+    "Organization",
+    "Corporation",
+    "SoftwareApplication",
+    "WebApplication",
+    "Product",
+    "WebSite",
+    "Service",
+    "Brand",
+  ]);
+  const matchedEntityTypes = signals.jsonLdTypes.filter((t) => targetEntityTypes.has(t));
+  if (matchedEntityTypes.length > 0) {
+    rules.push({
+      id: "AR-18",
+      pillar: "structured",
+      title: "Typed Schema.org Entity (Organization / SoftwareApplication / Product / WebSite)",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Declared recognized Schema.org entity @type: ${matchedEntityTypes.join(", ")}.`,
+      fix: "No change required; knowledge-graph entity disambiguation is active.",
+    });
+  } else if (signals.jsonLdTypes.length > 0) {
+    rules.push({
+      id: "AR-18",
+      pillar: "structured",
+      title: "Typed Schema.org Entity (Organization / SoftwareApplication / Product / WebSite)",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `JSON-LD present with @type [${signals.jsonLdTypes.join(", ")}], missing primary Organization/SoftwareApplication/Product/WebSite.`,
+      fix: "Add an Organization or SoftwareApplication @type node to your JSON-LD graph.",
+    });
+  } else {
+    rules.push({
+      id: "AR-18",
+      pillar: "structured",
+      title: "Typed Schema.org Entity (Organization / SoftwareApplication / Product / WebSite)",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "No typed Schema.org entity found in JSON-LD.",
+      fix: "Declare `@type: \"SoftwareApplication\"` or `@type: \"Organization\"` with `name`, `url`, and `description`.",
+    });
+  }
+
+  // AR-19 (3 pts): OpenGraph og:title + og:description
+  const ogTitle = extractMetaContent(homeHtml, "property", "og:title") || extractMetaContent(homeHtml, "name", "og:title");
+  const ogDesc = extractMetaContent(homeHtml, "property", "og:description") || extractMetaContent(homeHtml, "name", "og:description");
+  if (ogTitle.length >= 3 && ogDesc.length >= 15) {
+    rules.push({
+      id: "AR-19",
+      pillar: "structured",
+      title: "OpenGraph Entity Summary (og:title & og:description)",
+      status: "pass",
+      pointsEarned: 3,
+      maxPoints: 3,
+      evidence: `og:title ("${ogTitle.slice(0, 48)}") and og:description (${ogDesc.length} chars) verified.`,
+      fix: "No change required; OpenGraph card metadata is complete.",
+    });
+  } else if (ogTitle.length >= 3 || ogDesc.length >= 10) {
+    rules.push({
+      id: "AR-19",
+      pillar: "structured",
+      title: "OpenGraph Entity Summary (og:title & og:description)",
+      status: "warn",
+      pointsEarned: 1,
+      maxPoints: 3,
+      evidence: `Partial OpenGraph tags: og:title=${ogTitle ? "present" : "missing"}, og:description=${ogDesc ? "present" : "missing"}.`,
+      fix: "Include both <meta property=\"og:title\"> and <meta property=\"og:description\"> in <head>.",
+    });
+  } else {
+    rules.push({
+      id: "AR-19",
+      pillar: "structured",
+      title: "OpenGraph Entity Summary (og:title & og:description)",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 3,
+      evidence: "Neither og:title nor og:description found in root HTML.",
+      fix: "Add OpenGraph og:title and og:description meta tags for rich link unfurling and agent previews.",
+    });
+  }
+
+  // AR-20 (4 pts): Machine-readable /sitemap.xml or /openapi.json
+  let openApiValid = false;
+  if (openApiRes && openApiRes.ok && !isHtmlPayload(openApiRes.body, openApiRes.contentType)) {
+    try {
+      const parsedOa = JSON.parse(openApiRes.body) as Record<string, unknown>;
+      openApiValid = Boolean(parsedOa && typeof parsedOa === "object" && (parsedOa.openapi || parsedOa.swagger));
+    } catch {
+      openApiValid = false;
+    }
+  }
+  if (openApiValid || sitemapXmlValid) {
+    const foundWhich = [
+      sitemapXmlValid ? `/sitemap.xml (${signals.sitemapUrls.length} sampled URLs)` : "",
+      openApiValid ? `/openapi.json (${signals.openApiOperations.length} sampled ops)` : "",
+    ]
+      .filter(Boolean)
+      .join(" + ");
+    rules.push({
+      id: "AR-20",
+      pillar: "structured",
+      title: "Machine-Readable Route Index (/sitemap.xml or /openapi.json)",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Verified machine-readable specification: ${foundWhich}.`,
+      fix: "No change required; agents can enumerate structured routes deterministically.",
+    });
+  } else if (parsedRobots.sitemaps.length > 0) {
+    rules.push({
+      id: "AR-20",
+      pillar: "structured",
+      title: "Machine-Readable Route Index (/sitemap.xml or /openapi.json)",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `/sitemap.xml and /openapi.json returned non-200, though robots.txt points to ${parsedRobots.sitemaps[0]}.`,
+      fix: "Expose or redirect /sitemap.xml (and /openapi.json for APIs) at the root origin for standard discovery.",
+    });
+  } else {
+    rules.push({
+      id: "AR-20",
+      pillar: "structured",
+      title: "Machine-Readable Route Index (/sitemap.xml or /openapi.json)",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "Neither /sitemap.xml nor /openapi.json returned a valid XML/OpenAPI specification.",
+      fix: "Publish /sitemap.xml for web pages and /openapi.json for public REST endpoints.",
+    });
+  }
+
+  // =========================================================================
+  // PILLAR 5: MCP & Agent Tool Readiness (20 pts, AR-21..25)
+  // =========================================================================
+  let parsedMcp: Record<string, unknown> | null = null;
+  if (mcpRes && mcpRes.ok && mcpRes.byteLength > 2 && !isHtmlPayload(mcpRes.body, mcpRes.contentType)) {
+    try {
+      const candidate = JSON.parse(mcpRes.body);
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        parsedMcp = candidate as Record<string, unknown>;
+      }
+    } catch {
+      parsedMcp = null;
+    }
+  }
+
+  // AR-21 (4 pts): /.well-known/mcp.json reachable & valid JSON
+  if (parsedMcp && mcpRes) {
+    const isJsonMime = mcpRes.contentType.includes("json") || mcpRes.contentType === "";
+    rules.push({
+      id: "AR-21",
+      pillar: "mcp",
+      title: "/.well-known/mcp.json Discovery Manifest Reachable",
+      status: isJsonMime ? "pass" : "warn",
+      pointsEarned: isJsonMime ? 4 : 3,
+      maxPoints: 4,
+      evidence: `GET /.well-known/mcp.json returned HTTP 200 valid JSON (${mcpRes.byteLength} bytes, ${mcpRes.contentType || "application/json"}).`,
+      fix: isJsonMime
+        ? "No change required; MCP discovery manifest is valid JSON."
+        : "Serve /.well-known/mcp.json with `Content-Type: application/json; charset=utf-8`.",
+    });
+  } else {
+    const whyMcp = mcpRes
+      ? mcpRes.ok && isHtmlPayload(mcpRes.body, mcpRes.contentType)
+        ? "returned HTML SPA fallback instead of JSON"
+        : mcpRes.ok
+          ? "returned malformed JSON"
+          : mcpRes.error || `returned HTTP ${mcpRes.status}`
+      : "was not fetched";
+    rules.push({
+      id: "AR-21",
+      pillar: "mcp",
+      title: "/.well-known/mcp.json Discovery Manifest Reachable",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: `GET /.well-known/mcp.json ${whyMcp}.`,
+      fix: "Publish /.well-known/mcp.json declaring your Streamable HTTP MCP server endpoint and tools.",
+    });
+  }
+
+  // AR-22 (4 pts): Declares server endpoint/transport (streamable-http)
+  let mcpEndpointUrl = "";
+  let mcpTransport = "";
+  if (parsedMcp) {
+    const serialized = JSON.stringify(parsedMcp);
+    if (/streamable-http/i.test(serialized)) {
+      mcpTransport = "streamable-http";
+    } else if (/\bsse\b/i.test(serialized)) {
+      mcpTransport = "sse";
+    } else if (/\bhttp\b/i.test(serialized)) {
+      mcpTransport = "http";
+    }
+
+    const remotes = Array.isArray(parsedMcp.remotes) ? parsedMcp.remotes : [];
+    const firstRemote = remotes[0] as Record<string, unknown> | undefined;
+    const endpoints = Array.isArray(parsedMcp.endpoints) ? parsedMcp.endpoints : [];
+    const firstEp = endpoints[0] as Record<string, unknown> | undefined;
+    const serverObj = (parsedMcp.server && typeof parsedMcp.server === "object"
+      ? parsedMcp.server
+      : null) as Record<string, unknown> | null;
+
+    const candidateUrl =
+      (typeof parsedMcp.url === "string" && parsedMcp.url) ||
+      (typeof parsedMcp.endpoint === "string" && parsedMcp.endpoint) ||
+      (typeof parsedMcp.mcpEndpoint === "string" && parsedMcp.mcpEndpoint) ||
+      (firstRemote && typeof firstRemote.url === "string" && firstRemote.url) ||
+      (firstEp && typeof firstEp.url === "string" && firstEp.url) ||
+      (serverObj && typeof serverObj.url === "string" && serverObj.url) ||
+      "";
+    if (/^https?:\/\//i.test(candidateUrl)) {
+      mcpEndpointUrl = candidateUrl;
+    }
+  }
+
+  if (parsedMcp && mcpEndpointUrl && mcpTransport === "streamable-http") {
+    rules.push({
+      id: "AR-22",
+      pillar: "mcp",
+      title: "Streamable HTTP MCP Transport & Endpoint Declared",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Declared streamable-http MCP endpoint: ${mcpEndpointUrl}.`,
+      fix: "No change required; MCP clients can connect directly over Streamable HTTP.",
+    });
+  } else if (parsedMcp && (mcpEndpointUrl || mcpTransport)) {
+    rules.push({
+      id: "AR-22",
+      pillar: "mcp",
+      title: "Streamable HTTP MCP Transport & Endpoint Declared",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `Partial MCP transport metadata (transport="${mcpTransport || "unspecified"}", url="${mcpEndpointUrl || "missing"}").`,
+      fix: "Specify `\"type\": \"streamable-http\"` and an explicit HTTPS `\"url\"` inside /.well-known/mcp.json `remotes`.",
+    });
+  } else {
+    rules.push({
+      id: "AR-22",
+      pillar: "mcp",
+      title: "Streamable HTTP MCP Transport & Endpoint Declared",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "No Streamable HTTP MCP endpoint declared in /.well-known/mcp.json.",
+      fix: "Deploy a Streamable HTTP MCP bridge and reference its HTTPS URL with `type: \"streamable-http\"` in /.well-known/mcp.json.",
+    });
+  }
+
+  // AR-23 (4 pts): CORS Access-Control-Allow-Origin header on MCP / machine discovery artifacts
+  const mcpHasCors = Boolean(parsedMcp && mcpRes?.corsOrigin);
+  const secondaryHasCors = Boolean(
+    (openApiValid && openApiRes?.corsOrigin) || (llmsValid && llmsRes?.corsOrigin),
+  );
+  if (mcpHasCors && mcpRes) {
+    rules.push({
+      id: "AR-23",
+      pillar: "mcp",
+      title: "Cross-Origin Agent CORS Header (Access-Control-Allow-Origin)",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `/.well-known/mcp.json exposes Access-Control-Allow-Origin: ${mcpRes.corsOrigin}.`,
+      fix: "No change required; browser-based and sandboxed MCP clients can fetch discovery metadata cross-origin.",
+    });
+  } else if (secondaryHasCors) {
+    const corsVal = openApiRes?.corsOrigin || llmsRes?.corsOrigin;
+    rules.push({
+      id: "AR-23",
+      pillar: "mcp",
+      title: "Cross-Origin Agent CORS Header (Access-Control-Allow-Origin)",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `CORS header (${corsVal}) found on /llms.txt or /openapi.json, while /.well-known/mcp.json is missing CORS.`,
+      fix: "Return `Access-Control-Allow-Origin: *` on /.well-known/mcp.json and your Streamable HTTP /mcp endpoint.",
+    });
+  } else {
+    rules.push({
+      id: "AR-23",
+      pillar: "mcp",
+      title: "Cross-Origin Agent CORS Header (Access-Control-Allow-Origin)",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "No Access-Control-Allow-Origin header found on valid MCP, OpenAPI, or llms.txt discovery endpoints.",
+      fix: "Add `Access-Control-Allow-Origin: *` and `Access-Control-Allow-Methods: GET, POST, OPTIONS` on /.well-known/mcp.json and /mcp.",
+    });
+  }
+
+  // AR-24 (4 pts): Machine-callable API/MCP tool descriptions
+  let describedMcpTools = 0;
+  let bareMcpTools = 0;
+  if (parsedMcp && Array.isArray(parsedMcp.tools)) {
+    for (const t of parsedMcp.tools) {
+      if (t && typeof t === "object") {
+        const tr = t as Record<string, unknown>;
+        if (typeof tr.name === "string" && tr.name.trim()) {
+          if (typeof tr.description === "string" && tr.description.trim().length >= 10) {
+            describedMcpTools++;
+          } else {
+            bareMcpTools++;
+          }
+        }
+      }
+    }
+  }
+  const describedOaOps = signals.openApiOperations.filter((op) => op.summary.length >= 8).length;
+
+  if (describedMcpTools >= 1 || describedOaOps >= 1) {
+    const detail =
+      describedMcpTools >= 1
+        ? `${describedMcpTools} described MCP tool(s) in /.well-known/mcp.json`
+        : `${describedOaOps} described OpenAPI operation(s) in /openapi.json`;
+    rules.push({
+      id: "AR-24",
+      pillar: "mcp",
+      title: "Machine-Callable MCP Tool or OpenAPI Descriptions",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Verified ${detail}.`,
+      fix: "No change required; tool contracts include natural-language intent descriptions for LLM tool selection.",
+    });
+  } else if (bareMcpTools >= 1 || signals.openApiOperations.length >= 1) {
+    rules.push({
+      id: "AR-24",
+      pillar: "mcp",
+      title: "Machine-Callable MCP Tool or OpenAPI Descriptions",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: "Found tool or API operation names without natural-language `description` fields.",
+      fix: "Add concise action-oriented `description` and JSON Schema `inputSchema` fields to every exposed MCP tool.",
+    });
+  } else {
+    rules.push({
+      id: "AR-24",
+      pillar: "mcp",
+      title: "Machine-Callable MCP Tool or OpenAPI Descriptions",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "No MCP tool catalog or OpenAPI operation descriptions discovered.",
+      fix: "Expose described tools (e.g. `search_domain_knowledge`, `get_domain_overview`) in /.well-known/mcp.json and POST /mcp.",
+    });
+  }
+
+  // AR-25 (4 pts): Clear support / auth contact metadata
+  let machineContact = "";
+  if (parsedMcp) {
+    const contact = parsedMcp.contact as Record<string, unknown> | string | undefined;
+    const auth = parsedMcp.authentication ?? parsedMcp.auth;
+    if (typeof contact === "string" && contact.trim()) {
+      machineContact = contact.trim();
+    } else if (contact && typeof contact === "object") {
+      machineContact =
+        (typeof contact.email === "string" && contact.email) ||
+        (typeof contact.url === "string" && contact.url) ||
+        "";
+    } else if (typeof parsedMcp.support === "string") {
+      machineContact = parsedMcp.support;
+    } else if (typeof parsedMcp.documentation === "string" && auth) {
+      machineContact = parsedMcp.documentation;
+    }
+  }
+  if (!machineContact && openApiValid && openApiRes) {
+    try {
+      const oa = JSON.parse(openApiRes.body) as { info?: { contact?: { email?: string; url?: string } } };
+      machineContact = oa.info?.contact?.email || oa.info?.contact?.url || "";
+    } catch {
+      // ignore
+    }
+  }
+
+  if (machineContact) {
+    rules.push({
+      id: "AR-25",
+      pillar: "mcp",
+      title: "Machine-Readable Support & Authentication Contact",
+      status: "pass",
+      pointsEarned: 4,
+      maxPoints: 4,
+      evidence: `Declared machine-readable support/auth contact: ${machineContact}.`,
+      fix: "No change required; agent operators have clear auth and escalation metadata.",
+    });
+  } else if (signals.supportContact) {
+    rules.push({
+      id: "AR-25",
+      pillar: "mcp",
+      title: "Machine-Readable Support & Authentication Contact",
+      status: "warn",
+      pointsEarned: 2,
+      maxPoints: 4,
+      evidence: `HTML contact link detected (${signals.supportContact}), missing structured contact/authentication object in /.well-known/mcp.json.`,
+      fix: "Add `contact` and `authentication` fields inside /.well-known/mcp.json for automated client onboarding.",
+    });
+  } else {
+    rules.push({
+      id: "AR-25",
+      pillar: "mcp",
+      title: "Machine-Readable Support & Authentication Contact",
+      status: "fail",
+      pointsEarned: 0,
+      maxPoints: 4,
+      evidence: "No support contact or authentication metadata found in MCP manifest, OpenAPI, or root HTML.",
+      fix: "Declare `contact: { url, email }` and `authentication: { type }` in /.well-known/mcp.json.",
+    });
+  }
+
+  const pillarMeta: Array<{ id: PillarId; title: string; maxPoints: number }> = [
+    { id: "crawler", title: "AI Crawler Access", maxPoints: 20 },
+    { id: "ssr", title: "SSR & Content Signal", maxPoints: 20 },
+    { id: "llms_txt", title: "llms.txt Standard", maxPoints: 25 },
+    { id: "structured", title: "Structured Entity & API Metadata", maxPoints: 15 },
+    { id: "mcp", title: "MCP & Agent Tool Readiness", maxPoints: 20 },
+  ];
+
+  const pillars: PillarSummary[] = pillarMeta.map((meta) => {
+    const pointsEarned = rules
+      .filter((r) => r.pillar === meta.id)
+      .reduce((acc, r) => acc + r.pointsEarned, 0);
+    return {
+      id: meta.id,
+      title: meta.title,
+      pointsEarned,
+      maxPoints: meta.maxPoints,
+    };
+  });
+
+  const totalScore = pillars.reduce((acc, p) => acc + p.pointsEarned, 0);
+  const fetchSummary: Record<string, FetchDiagnostic> = {};
+  for (const path of AUDIT_PATHS) {
+    const r = resources[path];
+    if (r) {
+      fetchSummary[path] = {
+        status: r.status,
+        contentType: r.contentType,
+        byteLength: r.byteLength,
+        durationMs: r.durationMs,
+        ...(r.error ? { error: r.error } : {}),
+      };
+    }
+  }
+
+  return {
+    domain,
+    originUrl,
+    auditedAt,
+    totalScore,
+    grade: scoreToGrade(totalScore),
+    pillars,
+    rules,
+    signals,
+    fetchSummary,
+  };
+}
+
+export async function auditDomain(
+  rawInput: string,
+  options?: { fetcher?: typeof fetch; now?: string },
+): Promise<
+  | { ok: true; report: AuditReport; resources: ResourceMap }
+  | { ok: false; status: number; error: string }
+> {
+  const validated = normalizeAndValidateDomain(rawInput);
+  if (!validated.ok) {
+    return { ok: false, status: 400, error: validated.error };
+  }
+  const resources = await fetchDomainResources(validated.originUrl, options?.fetcher ?? fetch);
+  const report = evaluateDomainResources(
+    validated.domain,
+    validated.originUrl,
+    resources,
+    options?.now ?? new Date().toISOString(),
+  );
+  return { ok: true, report, resources };
+}

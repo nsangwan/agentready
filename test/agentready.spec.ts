@@ -1,0 +1,965 @@
+import {
+  createExecutionContext,
+  env,
+  SELF,
+  waitOnExecutionContext,
+} from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import { compileAndVerifyBundle } from "../src/compiler";
+import { handleWorkerRequest } from "../src/index";
+import type { ResourceMap } from "../src/types";
+import {
+  AUDIT_PATHS,
+  auditDomain,
+  evaluateDomainResources,
+  fetchResourceSafe,
+  isPrivateOrReservedIpv4,
+  normalizeAndValidateDomain,
+} from "../src/verifier";
+
+function buildMockFetcher(routes: Record<string, { status?: number; contentType?: string; cors?: string; location?: string; body?: string }>): typeof fetch {
+  return (async (input: RequestInfo | URL) => {
+    const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const u = new URL(urlStr);
+    const key = `${u.origin}${u.pathname}`;
+    const route = routes[key] ?? routes[u.pathname] ?? { status: 404, contentType: "text/plain", body: "Not Found" };
+    const headers = new Headers();
+    if (route.contentType) headers.set("Content-Type", route.contentType);
+    if (route.cors) headers.set("Access-Control-Allow-Origin", route.cors);
+    if (route.location) headers.set("Location", route.location);
+    return new Response(route.body ?? "", {
+      status: route.status ?? 200,
+      headers,
+    });
+  }) as typeof fetch;
+}
+
+const RICH_SSR_HTML_NO_CANONICAL = `<!doctype html>
+<html lang="en">
+<head>
+  <title>AcmeCloud — Enterprise Workflow Infrastructure for B2B Engineering Teams</title>
+  <meta name="description" content="AcmeCloud provides deterministic API orchestration, audit trails, and enterprise webhooks for modern engineering teams.">
+  <meta property="og:title" content="AcmeCloud — Enterprise Workflow Infrastructure">
+  <meta property="og:description" content="Deterministic API orchestration, audit trails, and enterprise webhooks for engineering teams.">
+  <script type="application/ld+json">
+    {"@context":"https://schema.org","@type":"SoftwareApplication","name":"AcmeCloud","url":"https://acmecloud.io"}
+  </script>
+</head>
+<body>
+  <main>
+    <h1>Enterprise Workflow Infrastructure for Modern B2B Teams</h1>
+    <p>AcmeCloud processes billions of idempotent API executions with deterministic replay, SOC 2 audit logs, and global edge routing for platform teams across financial services and developer tools.</p>
+    <h2>Deterministic Workflow Engine</h2>
+    <p>Define durable state machines, retry policies, and webhook ingestion pipelines with zero lost events and sub-10ms edge dispatch latency across 300+ locations.</p>
+    <h2>API Reference &amp; Webhooks</h2>
+    <p>Integrate our REST API, OpenAPI 3.1 SDKs, and HMAC-verified event streams directly into your production control plane.</p>
+    <nav>
+      <a href="/docs">Documentation</a>
+      <a href="/pricing">Pricing</a>
+      <a href="mailto:support@acmecloud.io">Contact Support</a>
+    </nav>
+  </main>
+</body>
+</html>`;
+
+const STANDARD_ROBOTS_TXT = [
+  "User-agent: GPTBot",
+  "Allow: /",
+  "User-agent: OAI-SearchBot",
+  "Allow: /",
+  "User-agent: ClaudeBot",
+  "Allow: /",
+  "User-agent: PerplexityBot",
+  "Allow: /",
+  "User-agent: Google-Extended",
+  "Allow: /",
+  "User-agent: *",
+  "Allow: /",
+  "Sitemap: https://acmecloud.io/sitemap.xml",
+].join("\n");
+
+const STANDARD_SITEMAP_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://acmecloud.io/</loc></url>
+  <url><loc>https://acmecloud.io/docs</loc></url>
+  <url><loc>https://acmecloud.io/pricing</loc></url>
+</urlset>`;
+
+const STANDARD_OPENAPI_JSON = JSON.stringify({
+  openapi: "3.1.0",
+  info: {
+    title: "AcmeCloud API",
+    version: "1.0.0",
+    contact: { email: "api@acmecloud.io" },
+  },
+  paths: {
+    "/v1/workflows": {
+      get: { summary: "List active workflows for the workspace" },
+      post: { summary: "Trigger a new deterministic workflow execution" },
+    },
+  },
+});
+
+async function invokeWorker(
+  request: Request,
+  options?: { externalFetcher?: typeof fetch; polarSecret?: string },
+): Promise<Response> {
+  const ctx = createExecutionContext();
+  const testEnv = {
+    ...env,
+    ...(options?.polarSecret ? { POLAR_WEBHOOK_SECRET: options.polarSecret } : {}),
+  };
+  const res = await handleWorkerRequest(request, testEnv, ctx, {
+    externalFetcher: options?.externalFetcher,
+  });
+  await waitOnExecutionContext(ctx);
+  return res;
+}
+
+async function signHmacHex(secret: string, message: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function signHmacBase64(secret: string, message: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  let bin = "";
+  for (const b of new Uint8Array(sig)) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+describe("1. SSRF Protection & Domain Normalization", () => {
+  it("normalizes bare domains and full HTTPS URLs to canonical lowercase hostname and origin", () => {
+    const a = normalizeAndValidateDomain("  Stripe.COM/docs/api?foo=1#top ");
+    expect(a).toEqual({ ok: true, domain: "stripe.com", originUrl: "https://stripe.com" });
+
+    const b = normalizeAndValidateDomain("http://Docs.Cloudflare.com.");
+    expect(b).toEqual({ ok: true, domain: "docs.cloudflare.com", originUrl: "https://docs.cloudflare.com" });
+  });
+
+  it("blocks localhost, .local, .internal, cloud metadata hostnames, and single-label hosts", () => {
+    for (const bad of [
+      "localhost",
+      "http://localhost:8787",
+      "api.localhost",
+      "printer.local",
+      "vault.internal",
+      "metadata.google.internal",
+      "host.docker.internal",
+      "intranet",
+      "127.0.0.1.nip.io",
+      "169.254.169.254.sslip.io",
+    ]) {
+      const res = normalizeAndValidateDomain(bad);
+      expect(res.ok, `Expected "${bad}" to be blocked`).toBe(false);
+    }
+  });
+
+  it("blocks RFC1918, loopback, link-local IMDS, and CGNAT IPv4 literals", () => {
+    for (const ip of [
+      "127.0.0.1",
+      "0.0.0.0",
+      "10.0.0.1",
+      "172.16.0.1",
+      "172.31.255.254",
+      "192.168.1.50",
+      "169.254.169.254",
+      "100.64.0.1",
+      "100.127.255.1",
+    ]) {
+      expect(isPrivateOrReservedIpv4(ip)).toBe(true);
+      expect(normalizeAndValidateDomain(ip).ok).toBe(false);
+      expect(normalizeAndValidateDomain(`http://${ip}/`).ok).toBe(false);
+    }
+  });
+
+  it("blocks decimal/hex integer IPv4 encodings and all IPv6 literals", () => {
+    for (const bad of [
+      "2130706433",
+      "0x7f000001",
+      "[::1]",
+      "https://[::1]/",
+      "https://[fe80::1]/",
+      "https://[fc00::1]/",
+      "https://[fd00::1234]/",
+      "https://[::ffff:127.0.0.1]/",
+    ]) {
+      expect(normalizeAndValidateDomain(bad).ok, `Expected "${bad}" to be blocked`).toBe(false);
+    }
+  });
+
+  it("blocks non-HTTP schemes, embedded credentials, and non-standard ports", () => {
+    for (const bad of [
+      "file:///etc/passwd",
+      "ftp://example.com/file",
+      "javascript:alert(1)",
+      "gopher://example.com",
+      "https://user:pass@example.com",
+      "https://example.com:8080",
+      "http://example.com:3000",
+    ]) {
+      expect(normalizeAndValidateDomain(bad).ok, `Expected "${bad}" to be blocked`).toBe(false);
+    }
+  });
+
+  it("blocks mid-flight HTTP 302 redirect SSRF targeting internal/metadata IPs", async () => {
+    const evilRedirectFetcher = buildMockFetcher({
+      "https://rebind-test.com/": {
+        status: 302,
+        location: "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+      },
+    });
+    const res = await fetchResourceSafe("https://rebind-test.com", "/", evilRedirectFetcher);
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("Blocked unsafe redirect target");
+  });
+
+  it("truncates oversized upstream responses strictly at the 250 KB read cap", async () => {
+    const hugeBody = "A".repeat(310 * 1024);
+    const hugeFetcher = buildMockFetcher({
+      "https://huge-test.com/": {
+        status: 200,
+        contentType: "text/html",
+        body: hugeBody,
+      },
+    });
+    const res = await fetchResourceSafe("https://huge-test.com", "/", hugeFetcher);
+    expect(res.ok).toBe(true);
+    expect(res.truncated).toBe(true);
+    expect(res.byteLength).toBe(250 * 1024);
+  });
+});
+
+describe("2. 25-Rule Deterministic Agent-Readiness Verifier (AR-01..AR-25)", () => {
+  it("scores AgentReady's own self-served routes at 100/100 (Grade A) across all 25 rules", async () => {
+    const resources: ResourceMap = {};
+    for (const path of AUDIT_PATHS) {
+      const resp = await SELF.fetch(`https://agentready.preps.in${path}`);
+      const body = await resp.text();
+      resources[path] = {
+        path,
+        url: `https://agentready.preps.in${path}`,
+        ok: resp.ok,
+        status: resp.status,
+        contentType: (resp.headers.get("content-type") || "").toLowerCase(),
+        corsOrigin: resp.headers.get("access-control-allow-origin"),
+        body,
+        byteLength: new TextEncoder().encode(body).byteLength,
+        truncated: false,
+        durationMs: 2,
+      };
+    }
+
+    const report = evaluateDomainResources("agentready.preps.in", "https://agentready.preps.in", resources);
+    expect(report.rules).toHaveLength(25);
+    expect(report.rules.map((r) => r.id)).toEqual(
+      Array.from({ length: 25 }, (_, i) => `AR-${String(i + 1).padStart(2, "0")}`),
+    );
+    const failed = report.rules.filter((r) => r.status !== "pass");
+    expect(failed).toEqual([]);
+    expect(report.totalScore).toBe(100);
+    expect(report.grade).toBe("A");
+  });
+
+  it("rejects HTML SPA soft-404 fallbacks on /llms.txt and /.well-known/mcp.json with 0 points", async () => {
+    const spaFallbackHtml = "<!doctype html><html><head><title>404 Page</title></head><body><div id='app'></div></body></html>";
+    const mockFetch = buildMockFetcher({
+      "/": { status: 200, contentType: "text/html", body: spaFallbackHtml },
+      "/robots.txt": { status: 200, contentType: "text/html", body: spaFallbackHtml },
+      "/sitemap.xml": { status: 200, contentType: "text/html", body: spaFallbackHtml },
+      "/llms.txt": { status: 200, contentType: "text/html", body: `# Fake Title\n> Summary inside HTML\n<html><body>[Link](https://spa.io)</body></html>` },
+      "/.well-known/mcp.json": { status: 200, contentType: "text/html", cors: "*", body: spaFallbackHtml },
+      "/openapi.json": { status: 404, contentType: "text/html", body: spaFallbackHtml },
+    });
+
+    const audited = await auditDomain("spa-shell.io", { fetcher: mockFetch });
+    expect(audited.ok).toBe(true);
+    if (!audited.ok) return;
+
+    const llmsPillar = audited.report.pillars.find((p) => p.id === "llms_txt");
+    const mcpPillar = audited.report.pillars.find((p) => p.id === "mcp");
+    expect(llmsPillar?.pointsEarned).toBe(0);
+    expect(mcpPillar?.pointsEarned).toBe(0);
+    expect(audited.report.rules.find((r) => r.id === "AR-01")?.status).toBe("fail");
+    expect(audited.report.rules.find((r) => r.id === "AR-07")?.status).toBe("fail");
+  });
+
+  it("enforces RFC 9309 specific User-agent overrides when GPTBot and ClaudeBot are Disallowed", async () => {
+    const restrictiveRobots = [
+      "User-agent: *",
+      "Allow: /",
+      "",
+      "User-agent: GPTBot",
+      "User-agent: OAI-SearchBot",
+      "Disallow: /",
+      "",
+      "User-agent: ClaudeBot",
+      "Disallow: /",
+      "",
+      "User-agent: PerplexityBot",
+      "Allow: /",
+      "User-agent: Google-Extended",
+      "Disallow: /",
+      "Sitemap: https://locked.example.com/sitemap.xml",
+    ].join("\n");
+
+    const mockFetch = buildMockFetcher({
+      "/": { status: 200, contentType: "text/html", body: RICH_SSR_HTML_NO_CANONICAL },
+      "/robots.txt": { status: 200, contentType: "text/plain", body: restrictiveRobots },
+      "/sitemap.xml": { status: 200, contentType: "application/xml", body: STANDARD_SITEMAP_XML },
+    });
+
+    const audited = await auditDomain("locked.example.com", { fetcher: mockFetch });
+    expect(audited.ok).toBe(true);
+    if (!audited.ok) return;
+
+    const byId = Object.fromEntries(audited.report.rules.map((r) => [r.id, r]));
+    expect(byId["AR-01"].status).toBe("pass");
+    expect(byId["AR-02"].status).toBe("fail");
+    expect(byId["AR-03"].status).toBe("fail");
+    expect(byId["AR-04"].status).toBe("warn");
+    expect(byId["AR-05"].status).toBe("pass");
+  });
+
+  it("distinguishes empty CSR JS shells from dense SSR HTML on AR-07 (>= 8% visible text ratio)", async () => {
+    const csrBundle = `<script>${"var x = 1234567890;\n".repeat(400)}</script>`;
+    const csrHtml = `<!doctype html><html><head><title>CSR App</title></head><body><div id="root">Loading</div>${csrBundle}</body></html>`;
+    const mockFetch = buildMockFetcher({
+      "/": { status: 200, contentType: "text/html", body: csrHtml },
+    });
+
+    const audited = await auditDomain("csr-only.example.com", { fetcher: mockFetch });
+    expect(audited.ok).toBe(true);
+    if (!audited.ok) return;
+    expect(audited.report.rules.find((r) => r.id === "AR-07")?.status).toBe("fail");
+  });
+
+  it("awards partial warn points when /llms.txt exceeds 32 KB compact budget (AR-16)", async () => {
+    const paddedLines = Array.from(
+      { length: 450 },
+      (_, idx) => `- [Guide Section ${idx}](https://bigdocs.io/docs/page-${idx}): Detailed technical guide covering API orchestration module number ${idx}.`,
+    ).join("\n");
+    const bigLlms = `# BigDocs Platform\n\n> Comprehensive enterprise API documentation and SDK guides for BigDocs.\n\n## Core Guides\n\n${paddedLines}\n\n## API Reference\n\n- [REST Spec](https://bigdocs.io/api): Primary API endpoint.\n`;
+
+    const mockFetch = buildMockFetcher({
+      "/": { status: 200, contentType: "text/html", body: RICH_SSR_HTML_NO_CANONICAL },
+      "/llms.txt": { status: 200, contentType: "text/markdown", body: bigLlms },
+    });
+
+    const audited = await auditDomain("bigdocs.io", { fetcher: mockFetch });
+    expect(audited.ok).toBe(true);
+    if (!audited.ok) return;
+    const ar16 = audited.report.rules.find((r) => r.id === "AR-16");
+    expect(ar16?.status).toBe("warn");
+    expect(ar16?.pointsEarned).toBe(2);
+  });
+
+  it("extracts OpenAPI 3.1 operations and scores AR-20 + AR-24 + AR-25 accurately", async () => {
+    const mockFetch = buildMockFetcher({
+      "/": { status: 200, contentType: "text/html", body: RICH_SSR_HTML_NO_CANONICAL },
+      "/robots.txt": { status: 200, contentType: "text/plain", body: STANDARD_ROBOTS_TXT },
+      "/openapi.json": { status: 200, contentType: "application/json", cors: "*", body: STANDARD_OPENAPI_JSON },
+    });
+
+    const audited = await auditDomain("api-first.io", { fetcher: mockFetch });
+    expect(audited.ok).toBe(true);
+    if (!audited.ok) return;
+
+    expect(audited.report.signals.openApiOperations).toHaveLength(2);
+    const byId = Object.fromEntries(audited.report.rules.map((r) => [r.id, r]));
+    expect(byId["AR-20"].status).toBe("pass");
+    expect(byId["AR-24"].status).toBe("pass");
+    expect(byId["AR-25"].status).toBe("pass");
+  });
+
+  it("verifies pillar point sums always equal totalScore and maxPoints sum to 100", async () => {
+    const mockFetch = buildMockFetcher({
+      "/": { status: 200, contentType: "text/html", body: RICH_SSR_HTML_NO_CANONICAL },
+      "/robots.txt": { status: 200, contentType: "text/plain", body: STANDARD_ROBOTS_TXT },
+      "/sitemap.xml": { status: 200, contentType: "application/xml", body: STANDARD_SITEMAP_XML },
+    });
+    const audited = await auditDomain("acmecloud.io", { fetcher: mockFetch });
+    expect(audited.ok).toBe(true);
+    if (!audited.ok) return;
+
+    const maxSum = audited.report.pillars.reduce((s, p) => s + p.maxPoints, 0);
+    const earnedSum = audited.report.pillars.reduce((s, p) => s + p.pointsEarned, 0);
+    expect(maxSum).toBe(100);
+    expect(earnedSum).toBe(audited.report.totalScore);
+  });
+});
+
+describe("3. AI llms.txt + Hosted MCP Compiler, Self-Verifier & Quotas", () => {
+  const baselineMockFetch = buildMockFetcher({
+    "/": { status: 200, contentType: "text/html", body: RICH_SSR_HTML_NO_CANONICAL },
+    "/robots.txt": { status: 200, contentType: "text/plain", body: STANDARD_ROBOTS_TXT },
+    "/sitemap.xml": { status: 200, contentType: "application/xml", body: STANDARD_SITEMAP_XML },
+    "/llms.txt": { status: 404, contentType: "text/plain", body: "Not Found" },
+    "/.well-known/mcp.json": { status: 404, contentType: "text/plain", body: "Not Found" },
+    "/openapi.json": { status: 404, contentType: "text/plain", body: "Not Found" },
+  });
+
+  it("compiles a 53/100 baseline B2B domain and dry-runs all 25 rules to a self-verified 96/100 (A)", async () => {
+    const res = await invokeWorker(
+      new Request("https://agentready.preps.in/api/v1/compile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ domain: "acmecloud.io" }),
+      }),
+      { externalFetcher: baselineMockFetch },
+    );
+
+    expect(res.status).toBe(200);
+    const payload = (await res.json()) as {
+      ok: boolean;
+      bundle: {
+        beforeScore: number;
+        afterScore: number;
+        afterGrade: string;
+        scoreDelta: number;
+        llmsTxt: string;
+        mcpManifestJson: string;
+        hostedMcpEndpoint: string;
+        afterPillars: Array<{ id: string; pointsEarned: number; maxPoints: number }>;
+      };
+    };
+    expect(payload.ok).toBe(true);
+    // Baseline: Crawler 20 + SSR 16 (no canonical) + llms.txt 0 + Structured 15 + MCP 2 (HTML mailto warn on AR-25) = 53 -> After: 20 + 16 + 25 + 15 + 20 = 96/100!
+    expect(payload.bundle.beforeScore).toBe(53);
+    expect(payload.bundle.afterScore).toBe(96);
+    expect(payload.bundle.afterGrade).toBe("A");
+    expect(payload.bundle.scoreDelta).toBe(43);
+    expect(payload.bundle.hostedMcpEndpoint).toBe("https://agentready.preps.in/mcp/acmecloud.io");
+    expect(payload.bundle.llmsTxt.startsWith("# ")).toBe(true);
+
+    const llmsAfter = payload.bundle.afterPillars.find((p) => p.id === "llms_txt");
+    const mcpAfter = payload.bundle.afterPillars.find((p) => p.id === "mcp");
+    expect(llmsAfter?.pointsEarned).toBe(25);
+    expect(mcpAfter?.pointsEarned).toBe(20);
+  });
+
+  it("accepts valid Workers AI Llama-3.3 markdown when it passes 25/25 self-verification", async () => {
+    const audited = await auditDomain("ai-good.example.com", { fetcher: baselineMockFetch });
+    expect(audited.ok).toBe(true);
+    if (!audited.ok) return;
+
+    const validAiMarkdown = [
+      "# AcmeCloud Platform",
+      "",
+      "> Deterministic workflow orchestration and enterprise webhooks for B2B platform engineering teams.",
+      "",
+      "## Documentation",
+      "",
+      "- [AcmeCloud Docs](https://ai-good.example.com/docs): Developer API guides and quickstarts.",
+      "- [Pricing Plans](https://ai-good.example.com/pricing): Usage and enterprise SLA tiers.",
+      "",
+      "## MCP & Agent Discovery",
+      "",
+      "- [Hosted MCP Bridge](https://agentready.preps.in/mcp/ai-good.example.com): Streamable HTTP MCP server.",
+    ].join("\n");
+
+    const bundle = await compileAndVerifyBundle({
+      report: audited.report,
+      resources: audited.resources,
+      appOrigin: "https://agentready.preps.in",
+      tier: "pro",
+      ai: {
+        run: async () => ({
+          response: validAiMarkdown,
+          usage: { total_tokens: 412 },
+        }),
+      },
+    });
+
+    expect(bundle.generator).toBe("workers-ai-llama-3.3-70b");
+    expect(bundle.tokensUsed).toBe(412);
+    expect(bundle.afterScore).toBe(96);
+  });
+
+  it("falls back deterministically when Workers AI returns malformed markdown failing Pillar 3 rules", async () => {
+    const audited = await auditDomain("ai-bad.example.com", { fetcher: baselineMockFetch });
+    expect(audited.ok).toBe(true);
+    if (!audited.ok) return;
+
+    const bundle = await compileAndVerifyBundle({
+      report: audited.report,
+      resources: audited.resources,
+      appOrigin: "https://agentready.preps.in",
+      tier: "free",
+      ai: {
+        run: async () => ({
+          response: "Here is some plain text without headings, blockquotes, or markdown links.",
+        }),
+      },
+    });
+
+    expect(bundle.generator).toBe("deterministic-structural-compiler");
+    const llmsPillar = bundle.afterPillars.find((p) => p.id === "llms_txt");
+    expect(llmsPillar?.pointsEarned).toBe(25);
+  });
+
+  it("enforces the 3-compile monthly free cap per domain with HTTP 402 and Polar upgrade link", async () => {
+    const domain = "quota-check.example.com";
+    for (let i = 1; i <= 3; i++) {
+      const okRes = await invokeWorker(
+        new Request("https://agentready.preps.in/api/v1/compile", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ domain }),
+        }),
+        { externalFetcher: baselineMockFetch },
+      );
+      expect(okRes.status).toBe(200);
+    }
+
+    const cappedRes = await invokeWorker(
+      new Request("https://agentready.preps.in/api/v1/compile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ domain }),
+      }),
+      { externalFetcher: baselineMockFetch },
+    );
+
+    expect(cappedRes.status).toBe(402);
+    const body = (await cappedRes.json()) as { ok: boolean; code: string; upgradeUrl: string };
+    expect(body.ok).toBe(false);
+    expect(body.code).toBe("QUOTA_EXCEEDED");
+    expect(body.upgradeUrl).toContain("buy.polar.sh/polar_cl_1fmaBRsouwWWV63Cnj7PH6WjH7gncyPkGtsPM1SE7ps");
+  });
+
+  it("rejects SSRF inputs on POST /api/v1/audit and POST /api/v1/compile with HTTP 400", async () => {
+    const r1 = await SELF.fetch("https://agentready.preps.in/api/v1/audit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ domain: "http://169.254.169.254/latest/meta-data" }),
+    });
+    expect(r1.status).toBe(400);
+
+    const r2 = await SELF.fetch("https://agentready.preps.in/api/v1/compile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ domain: "http://127.0.0.1:8787" }),
+    });
+    expect(r2.status).toBe(400);
+  });
+});
+
+describe("4. Public Scorecards, Dynamic SVG Badges & Leaderboard UI", () => {
+  const sampleFetcher = buildMockFetcher({
+    "/": { status: 200, contentType: "text/html", body: RICH_SSR_HTML_NO_CANONICAL },
+    "/robots.txt": { status: 200, contentType: "text/plain", body: STANDARD_ROBOTS_TXT },
+    "/sitemap.xml": { status: 200, contentType: "application/xml", body: STANDARD_SITEMAP_XML },
+  });
+
+  it("renders GET / workbench with ops.preps.in telemetry beacon, Polar Pro CTA, and sample chips", async () => {
+    const res = await SELF.fetch("https://agentready.preps.in/");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('src="https://ops.preps.in/beacon.js" data-app="agentready"');
+    expect(html).toContain("https://buy.polar.sh/polar_cl_1fmaBRsouwWWV63Cnj7PH6WjH7gncyPkGtsPM1SE7ps");
+    expect(html).toContain('data-sample-domain="cloudflare.com"');
+    expect(html).not.toContain("background-clip: text");
+  });
+
+  it("renders GET /audit/:domain with all 25 rules, embeddable badge snippet, and compiler controls", async () => {
+    await invokeWorker(
+      new Request("https://agentready.preps.in/api/v1/audit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ domain: "scorecard-demo.io" }),
+      }),
+      { externalFetcher: sampleFetcher },
+    );
+
+    const res = await SELF.fetch("https://agentready.preps.in/audit/scorecard-demo.io");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("scorecard-demo.io");
+    expect(html).toContain("AR-01");
+    expect(html).toContain("AR-25");
+    expect(html).toContain("/badge/scorecard-demo.io.svg");
+    expect(html).toContain('data-app="agentready"');
+  });
+
+  it("serves GET /badge/:domain.svg with verified score and blocks invalid SSRF badge domains", async () => {
+    const okRes = await invokeWorker(
+      new Request("https://agentready.preps.in/badge/scorecard-demo.io.svg"),
+      { externalFetcher: sampleFetcher },
+    );
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("content-type")).toContain("image/svg+xml");
+    expect(okRes.headers.get("cache-control")).toContain("s-maxage=900");
+    const svg = await okRes.text();
+    expect(svg).toContain("Agent Readiness");
+    expect(svg).toContain("53/100 (D)");
+
+    const badRes = await SELF.fetch("https://agentready.preps.in/badge/localhost.svg");
+    expect(badRes.status).toBe(400);
+  });
+
+  it("populates GET /leaderboard and GET /api/v1/leaderboard sorted by verified score", async () => {
+    const apiRes = await SELF.fetch("https://agentready.preps.in/api/v1/leaderboard");
+    expect(apiRes.status).toBe(200);
+    const json = (await apiRes.json()) as { ok: boolean; entries: Array<{ domain: string; totalScore: number }> };
+    expect(json.ok).toBe(true);
+    expect(json.entries.some((e) => e.domain === "scorecard-demo.io")).toBe(true);
+
+    const pageRes = await SELF.fetch("https://agentready.preps.in/leaderboard");
+    expect(pageRes.status).toBe(200);
+    const html = await pageRes.text();
+    expect(html).toContain("Public B2B Agent-Readiness Benchmark");
+    expect(html).toContain("scorecard-demo.io");
+  });
+
+  it("renders GET /pricing, /docs, /privacy, /terms, and serves static /logo.png + /favicon.png", async () => {
+    for (const route of ["/pricing", "/docs", "/privacy", "/terms"]) {
+      const res = await SELF.fetch(`https://agentready.preps.in${route}`);
+      expect(res.status, `Route ${route}`).toBe(200);
+      const html = await res.text();
+      expect(html).toContain('src="https://ops.preps.in/beacon.js" data-app="agentready"');
+    }
+
+    const logo = await SELF.fetch("https://agentready.preps.in/logo.png");
+    expect(logo.status).toBe(200);
+    expect(logo.headers.get("content-type")).toContain("image/png");
+
+    const fav = await SELF.fetch("https://agentready.preps.in/favicon.png");
+    expect(fav.status).toBe(200);
+    expect(fav.headers.get("content-type")).toContain("image/png");
+  });
+});
+
+describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Servers", () => {
+  const mcpMockFetch = buildMockFetcher({
+    "/": { status: 200, contentType: "text/html", body: RICH_SSR_HTML_NO_CANONICAL },
+    "/robots.txt": { status: 200, contentType: "text/plain", body: STANDARD_ROBOTS_TXT },
+    "/sitemap.xml": { status: 200, contentType: "application/xml", body: STANDARD_SITEMAP_XML },
+    "/openapi.json": { status: 200, contentType: "application/json", cors: "*", body: STANDARD_OPENAPI_JSON },
+  });
+
+  it("handles initialize, notifications/initialized (202), and tools/list on global POST /mcp", async () => {
+    const initRes = await SELF.fetch("https://agentready.preps.in/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const initJson = (await initRes.json()) as { result: { protocolVersion: string; serverInfo: { name: string } } };
+    expect(initJson.result.protocolVersion).toBe("2025-06-18");
+    expect(initJson.result.serverInfo.name).toBe("io.github.nsangwan/agentready");
+
+    const notifRes = await SELF.fetch("https://agentready.preps.in/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    expect(notifRes.status).toBe(202);
+
+    const listRes = await SELF.fetch("https://agentready.preps.in/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    });
+    const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    expect(listJson.result.tools.map((t) => t.name)).toEqual([
+      "audit_domain_agent_readiness",
+      "compile_verified_llms_txt",
+    ]);
+  });
+
+  it("executes audit_domain_agent_readiness and compile_verified_llms_txt via global POST /mcp", async () => {
+    const auditRpc = await invokeWorker(
+      new Request("https://agentready.preps.in/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/call",
+          params: { name: "audit_domain_agent_readiness", arguments: { domain: "mcp-target.io" } },
+        }),
+      }),
+      { externalFetcher: mcpMockFetch },
+    );
+    const auditBody = (await auditRpc.json()) as {
+      result: { structuredContent: { domain: string; totalScore: number } };
+    };
+    expect(auditBody.result.structuredContent.domain).toBe("mcp-target.io");
+    expect(auditBody.result.structuredContent.totalScore).toBeGreaterThan(50);
+
+    const compileRpc = await invokeWorker(
+      new Request("https://agentready.preps.in/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "tools/call",
+          params: { name: "compile_verified_llms_txt", arguments: { domain: "mcp-target.io" } },
+        }),
+      }),
+      { externalFetcher: mcpMockFetch },
+    );
+    const compileBody = (await compileRpc.json()) as {
+      result: { structuredContent: { afterScore: number; hostedMcpEndpoint: string } };
+    };
+    expect(compileBody.result.structuredContent.afterScore).toBe(96);
+    expect(compileBody.result.structuredContent.hostedMcpEndpoint).toBe(
+      "https://agentready.preps.in/mcp/mcp-target.io",
+    );
+  });
+
+  it("handles initialize and tools/list on per-domain hosted bridge POST /mcp/:domain", async () => {
+    const initRes = await invokeWorker(
+      new Request("https://agentready.preps.in/mcp/mcp-target.io", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+      }),
+      { externalFetcher: mcpMockFetch },
+    );
+    expect(initRes.status).toBe(200);
+    const initBody = (await initRes.json()) as { result: { serverInfo: { name: string } } };
+    expect(initBody.result.serverInfo.name).toBe("io.agentready.bridge/mcp-target.io");
+
+    const listRes = await invokeWorker(
+      new Request("https://agentready.preps.in/mcp/mcp-target.io", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      }),
+      { externalFetcher: mcpMockFetch },
+    );
+    const listBody = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    expect(listBody.result.tools.map((t) => t.name)).toContain("get_domain_overview");
+    expect(listBody.result.tools.map((t) => t.name)).toContain("search_domain_knowledge");
+    expect(listBody.result.tools.map((t) => t.name)).toContain("list_openapi_operations");
+  });
+
+  it("executes get_domain_overview and search_domain_knowledge on per-domain POST /mcp/:domain", async () => {
+    const overviewRes = await invokeWorker(
+      new Request("https://agentready.preps.in/mcp/mcp-target.io", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "get_domain_overview", arguments: { includeRules: true } },
+        }),
+      }),
+      { externalFetcher: mcpMockFetch },
+    );
+    const overviewJson = (await overviewRes.json()) as {
+      result: { structuredContent: { domain: string; compiledAfterScore: number; rules: unknown[] } };
+    };
+    expect(overviewJson.result.structuredContent.domain).toBe("mcp-target.io");
+    expect(overviewJson.result.structuredContent.compiledAfterScore).toBe(96);
+    expect(overviewJson.result.structuredContent.rules).toHaveLength(25);
+
+    const searchRes = await invokeWorker(
+      new Request("https://agentready.preps.in/mcp/mcp-target.io", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "search_domain_knowledge", arguments: { query: "documentation workflows", limit: 3 } },
+        }),
+      }),
+      { externalFetcher: mcpMockFetch },
+    );
+    const searchJson = (await searchRes.json()) as {
+      result: { structuredContent: { matchCount: number; results: Array<{ url: string }> } };
+    };
+    expect(searchJson.result.structuredContent.matchCount).toBeGreaterThan(0);
+    expect(searchJson.result.structuredContent.results[0].url).toContain("https://");
+  });
+
+  it("returns 405 Method Not Allowed on GET /mcp and 204 on OPTIONS /mcp", async () => {
+    const getRes = await SELF.fetch("https://agentready.preps.in/mcp");
+    expect(getRes.status).toBe(405);
+    expect(getRes.headers.get("allow")).toContain("POST");
+
+    const optRes = await SELF.fetch("https://agentready.preps.in/mcp", { method: "OPTIONS" });
+    expect(optRes.status).toBe(204);
+    expect(optRes.headers.get("access-control-allow-origin")).toBe("*");
+  });
+});
+
+describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
+  const secret = "polar_test_secret_9f8e7d6c5b4a3210";
+  const proDomainFetcher = buildMockFetcher({
+    "/": { status: 200, contentType: "text/html", body: RICH_SSR_HTML_NO_CANONICAL },
+    "/robots.txt": { status: 200, contentType: "text/plain", body: STANDARD_ROBOTS_TXT },
+  });
+
+  it("rejects unsigned or tampered Polar webhook requests with HTTP 401", async () => {
+    const res = await invokeWorker(
+      new Request("https://agentready.preps.in/api/webhooks/polar", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-polar-signature": "sha256=deadbeef0000",
+        },
+        body: JSON.stringify({ type: "subscription.active", data: { id: "sub_1" } }),
+      }),
+      { polarSecret: secret },
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it("verifies Standard Webhooks HMAC signature, activates AGRD license Pro tier past free cap, and revokes on cancel", async () => {
+    const proDomain = "pro-customer.io";
+    const licenseKey = "AGRD-99AA-BB22-CC33";
+    const webhookBody = JSON.stringify({
+      type: "subscription.active",
+      data: {
+        id: "sub_9001",
+        product_id: "5286d9b4-c356-4d49-b142-e2e0c043054f",
+        license_key: licenseKey,
+        customer: { email: "cto@pro-customer.io" },
+        metadata: { domain: proDomain },
+      },
+    });
+    const whId = "msg_polar_001";
+    const whTs = String(Math.floor(Date.now() / 1000));
+    const sigB64 = await signHmacBase64(secret, `${whId}.${whTs}.${webhookBody}`);
+
+    const whRes = await invokeWorker(
+      new Request("https://agentready.preps.in/api/webhooks/polar", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "webhook-id": whId,
+          "webhook-timestamp": whTs,
+          "webhook-signature": `v1,${sigB64}`,
+        },
+        body: webhookBody,
+      }),
+      { polarSecret: secret },
+    );
+    expect(whRes.status).toBe(200);
+    const whJson = (await whRes.json()) as { ok: boolean; status: string; domain: string };
+    expect(whJson.ok).toBe(true);
+    expect(whJson.status).toBe("active");
+    expect(whJson.domain).toBe(proDomain);
+
+    // Pro domain can compile 4+ times (exceeding the 3-compile free cap)
+    for (let i = 1; i <= 4; i++) {
+      const compRes = await invokeWorker(
+        new Request("https://agentready.preps.in/api/v1/compile", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-AgentReady-License": licenseKey,
+          },
+          body: JSON.stringify({ domain: proDomain }),
+        }),
+        { externalFetcher: proDomainFetcher },
+      );
+      expect(compRes.status).toBe(200);
+      if (i === 4) {
+        const compJson = (await compRes.json()) as { bundle: { tier: string } };
+        expect(compJson.bundle.tier).toBe("pro");
+      }
+    }
+
+    // Revoke via x-polar-signature hex HMAC
+    const revokeBody = JSON.stringify({
+      type: "subscription.revoked",
+      data: {
+        id: "sub_9001_rev",
+        license_key: licenseKey,
+        metadata: { domain: proDomain },
+      },
+    });
+    const hexSig = await signHmacHex(secret, revokeBody);
+    const revRes = await invokeWorker(
+      new Request("https://agentready.preps.in/api/webhooks/polar", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-polar-signature": `sha256=${hexSig}`,
+        },
+        body: revokeBody,
+      }),
+      { polarSecret: secret },
+    );
+    expect(revRes.status).toBe(200);
+    const revJson = (await revRes.json()) as { status: string };
+    expect(revJson.status).toBe("revoked");
+
+    // Next compile now hits free cap (4 >= 3) -> 402
+    const afterRevoke = await invokeWorker(
+      new Request("https://agentready.preps.in/api/v1/compile", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-AgentReady-License": licenseKey,
+        },
+        body: JSON.stringify({ domain: proDomain }),
+      }),
+      { externalFetcher: proDomainFetcher },
+    );
+    expect(afterRevoke.status).toBe(402);
+  });
+
+  it("serves /llms.txt, /.well-known/mcp.json, /robots.txt, and /openapi.json with CORS and valid schemas", async () => {
+    const llms = await SELF.fetch("https://agentready.preps.in/llms.txt");
+    expect(llms.status).toBe(200);
+    expect(llms.headers.get("content-type")).toContain("text/markdown");
+    expect(llms.headers.get("access-control-allow-origin")).toBe("*");
+    expect((await llms.text()).startsWith("# AgentReady")).toBe(true);
+
+    const mcp = await SELF.fetch("https://agentready.preps.in/.well-known/mcp.json");
+    expect(mcp.status).toBe(200);
+    expect(mcp.headers.get("access-control-allow-origin")).toBe("*");
+    const mcpJson = (await mcp.json()) as { name: string; remotes: Array<{ type: string; url: string }> };
+    expect(mcpJson.name).toBe("io.github.nsangwan/agentready");
+    expect(mcpJson.remotes[0]).toEqual({
+      type: "streamable-http",
+      url: "https://agentready.preps.in/mcp",
+    });
+
+    const robots = await SELF.fetch("https://agentready.preps.in/robots.txt");
+    expect(robots.status).toBe(200);
+    expect(await robots.text()).toContain("Sitemap: https://agentready.preps.in/sitemap.xml");
+  });
+
+  it("serves dynamic /sitemap.xml including audited domains and serves IndexNow /<32-hex-key>.txt", async () => {
+    const sm = await SELF.fetch("https://agentready.preps.in/sitemap.xml");
+    expect(sm.status).toBe(200);
+    expect(sm.headers.get("content-type")).toContain("application/xml");
+    const xml = await sm.text();
+    expect(xml).toContain("https://agentready.preps.in/leaderboard");
+    expect(xml).toContain("https://agentready.preps.in/audit/");
+
+    const key = env.INDEXNOW_KEY;
+    expect(key).toMatch(/^[0-9a-f]{32}$/);
+    const idxNow = await SELF.fetch(`https://agentready.preps.in/${key}.txt`);
+    expect(idxNow.status).toBe(200);
+    expect(await idxNow.text()).toBe(key);
+  });
+});

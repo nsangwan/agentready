@@ -1,0 +1,1405 @@
+import { compileAndVerifyBundle, searchBundleKnowledge } from "./compiler";
+import { AgentReadyDO } from "./do";
+import type {
+  AuditReport,
+  CompiledBundle,
+  LeaderboardEntry,
+  McpToolDef,
+} from "./types";
+import {
+  renderAuditScorecardPage,
+  renderDocsPage,
+  renderDynamicBadgeSvg,
+  renderHomePage,
+  renderLayout,
+  renderLeaderboardPage,
+  renderLegalPage,
+  renderPricingPage,
+  escapeHtml,
+} from "./ui";
+import { auditDomain, normalizeAndValidateDomain } from "./verifier";
+
+export { AgentReadyDO };
+
+type WorkerEnv = Env & {
+  POLAR_WEBHOOK_SECRET?: string;
+};
+
+type FetcherOverride = {
+  externalFetcher?: typeof fetch;
+};
+
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers":
+    "Content-Type, Authorization, X-AgentReady-License, Mcp-Session-Id, MCP-Protocol-Version",
+};
+
+function currentPeriodYm(now: Date = new Date()): string {
+  return now.toISOString().slice(0, 7);
+}
+
+function jsonResponse(body: unknown, status: number = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(JSON.stringify(body, null, 2), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...CORS_HEADERS,
+      ...(extraHeaders ?? {}),
+    },
+  });
+}
+
+function htmlResponse(html: string, status: number = 200): Response {
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
+    },
+  });
+}
+
+function emitTelemetry(
+  ctx: ExecutionContext,
+  kind: "error" | "friction" | "funnel",
+  event: string,
+  meta: Record<string, unknown> = {},
+  fetcher: typeof fetch = fetch,
+): void {
+  const payload = {
+    app: "agentready",
+    kind,
+    event,
+    ts: new Date().toISOString(),
+    ...meta,
+  };
+  ctx.waitUntil(
+    fetcher("https://ops.preps.in/v1/ingest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).catch(() => {}),
+  );
+}
+
+function reportToLeaderboardEntry(
+  report: AuditReport,
+  hasCompiledBridge: boolean = false,
+  compiledAfterScore: number | null = null,
+): LeaderboardEntry {
+  const getPillar = (id: string) => report.pillars.find((p) => p.id === id)?.pointsEarned ?? 0;
+  return {
+    domain: report.domain,
+    totalScore: report.totalScore,
+    grade: report.grade,
+    crawlerScore: getPillar("crawler"),
+    ssrScore: getPillar("ssr"),
+    llmsTxtScore: getPillar("llms_txt"),
+    structuredScore: getPillar("structured"),
+    mcpScore: getPillar("mcp"),
+    hasCompiledBridge,
+    compiledAfterScore,
+    auditedAt: report.auditedAt,
+  };
+}
+
+const GLOBAL_MCP_TOOLS: McpToolDef[] = [
+  {
+    name: "audit_domain_agent_readiness",
+    description:
+      "Execute a deterministic 25-rule Agent-Readiness audit on any public HTTPS domain across AI crawler permissions, SSR content signal, llms.txt syntax, JSON-LD entities, and MCP discovery.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        domain: {
+          type: "string",
+          description: "Public domain name or URL to audit (for example: cloudflare.com or stripe.com).",
+        },
+      },
+      required: ["domain"],
+    },
+  },
+  {
+    name: "compile_verified_llms_txt",
+    description:
+      "Synthesize a spec-compliant /llms.txt and /.well-known/mcp.json + hosted Streamable HTTP MCP bridge for a public domain, dry-run all 25 verifier rules, and return the Before -> After score diff.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        domain: {
+          type: "string",
+          description: "Public domain name to audit and compile.",
+        },
+        licenseKey: {
+          type: "string",
+          description: "Optional AGRD Pro license key for higher monthly compilation quotas.",
+        },
+      },
+      required: ["domain"],
+    },
+  },
+];
+
+function buildOwnRobotsTxt(appOrigin: string): string {
+  return [
+    "User-agent: GPTBot",
+    "Allow: /",
+    "",
+    "User-agent: OAI-SearchBot",
+    "Allow: /",
+    "",
+    "User-agent: ClaudeBot",
+    "Allow: /",
+    "",
+    "User-agent: anthropic-ai",
+    "Allow: /",
+    "",
+    "User-agent: PerplexityBot",
+    "Allow: /",
+    "",
+    "User-agent: Google-Extended",
+    "Allow: /",
+    "",
+    "User-agent: *",
+    "Allow: /",
+    "",
+    `Sitemap: ${appOrigin}/sitemap.xml`,
+    "",
+  ].join("\n");
+}
+
+function buildOwnLlmsTxt(appOrigin: string): string {
+  return [
+    "# AgentReady",
+    "",
+    "> Deterministic 25-rule Agent-Readiness verifier, self-verifying llms.txt compiler, and hosted Streamable HTTP Model Context Protocol (MCP) bridge for B2B domains.",
+    "",
+    "AgentReady benchmarks public domains on a 100-point deterministic specification covering AI crawler access, server-rendered HTML content density, llmstxt.org syntax, Schema.org JSON-LD entities, and MCP tool discovery.",
+    "",
+    "## Core Platform & Benchmark",
+    "",
+    `- [AgentReady Audit Workbench](${appOrigin}/): Run instant 25-rule domain audits and compile self-verified /llms.txt and /.well-known/mcp.json artifacts.`,
+    `- [Public B2B Agent-Readiness Benchmark](${appOrigin}/leaderboard): Live leaderboard comparing verified scores across SaaS and infrastructure domains.`,
+    `- [AgentReady Pro Pricing](${appOrigin}/pricing): Free public verifier tier and $99/mo Pro continuous compilation and hosted MCP tier.`,
+    "",
+    "## Machine APIs & MCP Discovery",
+    "",
+    `- [MCP & REST API Documentation](${appOrigin}/docs): Integration reference for POST /mcp, POST /mcp/:domain, POST /api/v1/audit, and POST /api/v1/compile.`,
+    `- [Global Streamable HTTP MCP Server](${appOrigin}/mcp): JSON-RPC 2.0 MCP server exposing audit_domain_agent_readiness and compile_verified_llms_txt.`,
+    `- [MCP Discovery Manifest](${appOrigin}/.well-known/mcp.json): Machine-readable Streamable HTTP discovery metadata and tool schemas.`,
+    `- [OpenAPI 3.1 Specification](${appOrigin}/openapi.json): REST API schema for automated CI/CD verification gates.`,
+    "",
+    "## Policies & Support",
+    "",
+    `- [Privacy Policy](${appOrigin}/privacy): Data handling for public HTTP verification probes and Polar.sh subscription metadata.`,
+    `- [Terms of Service](${appOrigin}/terms): Service terms for public domain audits and AgentReady Pro subscriptions.`,
+    "",
+  ].join("\n");
+}
+
+function buildOwnMcpManifest(appOrigin: string): Record<string, unknown> {
+  return {
+    schemaVersion: "2025-11-25",
+    name: "io.github.nsangwan/agentready",
+    title: "AgentReady — 25-Rule Agent-Readiness Verifier & llms.txt Compiler",
+    description:
+      "Audit B2B domains across 25 AI crawler, SSR, llms.txt, and MCP rules, and compile self-verified llms.txt + hosted MCP bridges.",
+    protocolVersion: "2025-06-18",
+    remotes: [
+      {
+        type: "streamable-http",
+        url: `${appOrigin}/mcp`,
+      },
+    ],
+    authentication: {
+      type: "none",
+      documentation: `${appOrigin}/docs`,
+    },
+    contact: {
+      url: `${appOrigin}/docs`,
+      email: "ops@preps.in",
+    },
+    capabilities: {
+      tools: {
+        listChanged: false,
+      },
+    },
+    tools: GLOBAL_MCP_TOOLS,
+  };
+}
+
+function buildOwnOpenApi(appOrigin: string): Record<string, unknown> {
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "AgentReady API",
+      version: "1.0.0",
+      description:
+        "Deterministic 25-rule Agent-Readiness auditor, self-verifying llms.txt compiler, and hosted Streamable HTTP MCP bridge.",
+      contact: {
+        name: "AgentReady Support",
+        email: "ops@preps.in",
+        url: `${appOrigin}/docs`,
+      },
+    },
+    servers: [{ url: appOrigin }],
+    paths: {
+      "/api/v1/audit": {
+        post: {
+          operationId: "auditDomain",
+          summary: "Execute a 25-rule deterministic Agent-Readiness audit on a public domain",
+        },
+      },
+      "/api/v1/compile": {
+        post: {
+          operationId: "compileVerifiedArtifacts",
+          summary: "Compile self-verified /llms.txt and /.well-known/mcp.json + hosted Streamable HTTP MCP bridge",
+        },
+      },
+      "/api/v1/leaderboard": {
+        get: {
+          operationId: "listLeaderboard",
+          summary: "List ranked domains from the B2B Agent-Readiness Benchmark",
+        },
+      },
+      "/mcp": {
+        post: {
+          operationId: "globalMcpRpc",
+          summary: "Global Streamable HTTP Model Context Protocol JSON-RPC 2.0 endpoint",
+        },
+      },
+    },
+  };
+}
+
+function buildSitemapXml(appOrigin: string, entries: LeaderboardEntry[]): string {
+  const staticPaths = ["/", "/leaderboard", "/docs", "/pricing", "/privacy", "/terms"];
+  const urls = [
+    ...staticPaths.map((p) => `${appOrigin}${p}`),
+    ...entries.map((e) => `${appOrigin}/audit/${encodeURIComponent(e.domain)}`),
+  ];
+  const items = urls
+    .map((u) => `  <url><loc>${escapeHtml(u)}</loc></url>`)
+    .join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${items}\n</urlset>\n`;
+}
+
+function hexToBytes(hex: string): Uint8Array | null {
+  const clean = hex.trim().replace(/^sha256=/i, "");
+  if (clean.length === 0 || clean.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(clean)) {
+    return null;
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function base64ToBytes(b64: string): Uint8Array | null {
+  try {
+    const bin = atob(b64.trim());
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+async function verifyHmacSha256(keyBytes: Uint8Array, signatureBytes: Uint8Array, message: string): Promise<boolean> {
+  if (keyBytes.byteLength === 0 || signatureBytes.byteLength === 0) return false;
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["verify"],
+  );
+  return crypto.subtle.verify("HMAC", cryptoKey, signatureBytes, new TextEncoder().encode(message));
+}
+
+async function verifyPolarWebhookSignature(
+  request: Request,
+  rawBody: string,
+  secret: string,
+): Promise<boolean> {
+  const trimmedSecret = secret.trim();
+  if (!trimmedSecret) return false;
+
+  const candidateKeyBytes: Uint8Array[] = [new TextEncoder().encode(trimmedSecret)];
+  if (trimmedSecret.startsWith("whsec_")) {
+    const decoded = base64ToBytes(trimmedSecret.slice("whsec_".length));
+    if (decoded) candidateKeyBytes.push(decoded);
+  } else if (trimmedSecret.startsWith("polar_whs_")) {
+    const decoded = base64ToBytes(trimmedSecret.slice("polar_whs_".length));
+    if (decoded) candidateKeyBytes.push(decoded);
+  } else {
+    const decoded = base64ToBytes(trimmedSecret);
+    if (decoded && decoded.byteLength >= 16) candidateKeyBytes.push(decoded);
+  }
+
+  // 1. Standard Webhooks (webhook-id + webhook-timestamp + webhook-signature: v1,<base64>)
+  const whId = request.headers.get("webhook-id");
+  const whTs = request.headers.get("webhook-timestamp");
+  const whSig = request.headers.get("webhook-signature");
+  if (whId && whTs && whSig) {
+    const tsNum = Number(whTs);
+    if (!Number.isFinite(tsNum) || Math.abs(Date.now() / 1000 - tsNum) > 300) {
+      return false;
+    }
+    const signedPayload = `${whId}.${whTs}.${rawBody}`;
+    const parts = whSig.split(/\s+/);
+    for (const part of parts) {
+      const [ver, b64] = part.split(",");
+      if (ver === "v1" && b64) {
+        const sigBytes = base64ToBytes(b64);
+        if (!sigBytes) continue;
+        for (const keyBytes of candidateKeyBytes) {
+          if (await verifyHmacSha256(keyBytes, sigBytes, signedPayload)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Direct HMAC-SHA256 header (x-polar-signature: sha256=<hex> or <hex>)
+  const directSig = request.headers.get("x-polar-signature");
+  if (directSig) {
+    const sigBytes = hexToBytes(directSig);
+    if (sigBytes) {
+      for (const keyBytes of candidateKeyBytes) {
+        if (await verifyHmacSha256(keyBytes, sigBytes, rawBody)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+async function executeAndPersistAudit(
+  rawDomain: string,
+  env: WorkerEnv,
+  fetcher: typeof fetch = fetch,
+): Promise<
+  | { ok: true; report: AuditReport }
+  | { ok: false; status: number; error: string }
+> {
+  const result = await auditDomain(rawDomain, { fetcher });
+  if (!result.ok) {
+    return result;
+  }
+  const domainStub = env.AGENT_DO.getByName(result.report.domain);
+  await domainStub.saveAudit(result.report, result.resources);
+
+  const lbStub = env.AGENT_DO.getByName("__leaderboard__");
+  await lbStub.upsertLeaderboardEntry(reportToLeaderboardEntry(result.report));
+
+  return { ok: true, report: result.report };
+}
+
+async function executeAndPersistCompile(params: {
+  rawDomain: string;
+  licenseKey?: string;
+  env: WorkerEnv;
+  appOrigin: string;
+  fetcher?: typeof fetch;
+}): Promise<
+  | { ok: true; report: AuditReport; bundle: CompiledBundle; remainingCompiles: number }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  const validated = normalizeAndValidateDomain(params.rawDomain);
+  if (!validated.ok) {
+    return { ok: false, status: 400, code: "INVALID_DOMAIN", error: validated.error };
+  }
+  const domain = validated.domain;
+  const periodYm = currentPeriodYm();
+
+  let externalProVerified = false;
+  if (params.licenseKey && params.licenseKey.trim()) {
+    const billingStub = params.env.AGENT_DO.getByName("__billing__");
+    const check = await billingStub.verifyLicenseKey(params.licenseKey.trim(), domain);
+    if (check.ok && check.data.valid) {
+      externalProVerified = true;
+    }
+  }
+
+  const domainStub = params.env.AGENT_DO.getByName(domain);
+  const quota = await domainStub.checkCompileQuota(domain, periodYm, externalProVerified);
+  if (!quota.ok) {
+    return {
+      ok: false,
+      status: quota.status,
+      code: quota.code,
+      error: quota.message,
+    };
+  }
+
+  const stateRes = await domainStub.getDomainState(domain, periodYm);
+  let report = stateRes.ok ? stateRes.data.report : null;
+  let resources = stateRes.ok ? stateRes.data.resources : null;
+
+  if (!report || !resources) {
+    const audited = await auditDomain(domain, { fetcher: params.fetcher ?? fetch });
+    if (!audited.ok) {
+      return { ok: false, status: audited.status, code: "AUDIT_FAILED", error: audited.error };
+    }
+    report = audited.report;
+    resources = audited.resources;
+    await domainStub.saveAudit(report, resources);
+  }
+
+  const bundle = await compileAndVerifyBundle({
+    report,
+    resources,
+    appOrigin: params.appOrigin,
+    ai: params.env.AI,
+    tier: quota.data.tier,
+  });
+
+  await domainStub.saveCompilation(bundle, periodYm);
+
+  const lbStub = params.env.AGENT_DO.getByName("__leaderboard__");
+  await lbStub.upsertLeaderboardEntry(
+    reportToLeaderboardEntry(report, true, bundle.afterScore),
+  );
+
+  return {
+    ok: true,
+    report,
+    bundle,
+    remainingCompiles: quota.data.remainingCompiles,
+  };
+}
+
+type JsonRpcRequest = {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+};
+
+function negotiateMcpVersion(requested: unknown): string {
+  const supported = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+  if (typeof requested === "string" && supported.includes(requested)) {
+    return requested;
+  }
+  return "2025-06-18";
+}
+
+async function handleGlobalMcpMessage(
+  msg: JsonRpcRequest,
+  env: WorkerEnv,
+  ctx: ExecutionContext,
+  appOrigin: string,
+  fetcher: typeof fetch,
+): Promise<Record<string, unknown> | null> {
+  const hasId = Object.prototype.hasOwnProperty.call(msg, "id");
+  if (!hasId) {
+    return null; // JSON-RPC notification
+  }
+  const id = msg.id ?? null;
+
+  if (msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32600, message: "Invalid JSON-RPC 2.0 request." },
+    };
+  }
+
+  if (msg.method === "initialize") {
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: negotiateMcpVersion(msg.params?.protocolVersion),
+        capabilities: {
+          tools: { listChanged: false },
+        },
+        serverInfo: {
+          name: "io.github.nsangwan/agentready",
+          version: "1.0.0",
+        },
+        instructions:
+          "Use audit_domain_agent_readiness to verify any public domain across 25 deterministic rules, and compile_verified_llms_txt to synthesize and self-verify /llms.txt + /.well-known/mcp.json.",
+      },
+    };
+  }
+
+  if (msg.method === "ping") {
+    return { jsonrpc: "2.0", id, result: {} };
+  }
+
+  if (msg.method === "tools/list") {
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: { tools: GLOBAL_MCP_TOOLS },
+    };
+  }
+
+  if (msg.method === "tools/call") {
+    const toolName = typeof msg.params?.name === "string" ? msg.params.name : "";
+    const args =
+      msg.params?.arguments && typeof msg.params.arguments === "object"
+        ? (msg.params.arguments as Record<string, unknown>)
+        : {};
+
+    emitTelemetry(ctx, "funnel", "mcp_call", { scope: "global", tool: toolName }, fetcher);
+
+    if (toolName === "audit_domain_agent_readiness") {
+      const domainArg = typeof args.domain === "string" ? args.domain : "";
+      const res = await executeAndPersistAudit(domainArg, env, fetcher);
+      if (!res.ok) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: `Audit rejected: ${res.error}` }],
+          },
+        };
+      }
+      const summary = {
+        domain: res.report.domain,
+        totalScore: res.report.totalScore,
+        grade: res.report.grade,
+        scorecardUrl: `${appOrigin}/audit/${res.report.domain}`,
+        badgeUrl: `${appOrigin}/badge/${res.report.domain}.svg`,
+        pillars: res.report.pillars,
+        failingOrWarningRules: res.report.rules.filter((r) => r.status !== "pass"),
+      };
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: JSON.stringify(summary, null, 2) }],
+          structuredContent: summary,
+        },
+      };
+    }
+
+    if (toolName === "compile_verified_llms_txt") {
+      const domainArg = typeof args.domain === "string" ? args.domain : "";
+      const licenseArg = typeof args.licenseKey === "string" ? args.licenseKey : undefined;
+      const res = await executeAndPersistCompile({
+        rawDomain: domainArg,
+        licenseKey: licenseArg,
+        env,
+        appOrigin,
+        fetcher,
+      });
+      if (!res.ok) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: `Compile error (${res.code}): ${res.error}` }],
+          },
+        };
+      }
+      const payload = {
+        domain: res.bundle.domain,
+        beforeScore: res.bundle.beforeScore,
+        afterScore: res.bundle.afterScore,
+        scoreDelta: res.bundle.scoreDelta,
+        hostedMcpEndpoint: res.bundle.hostedMcpEndpoint,
+        llmsTxt: res.bundle.llmsTxt,
+        mcpManifestJson: res.bundle.mcpManifestJson,
+      };
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+          structuredContent: payload,
+        },
+      };
+    }
+
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32601, message: `Unknown tool "${toolName}".` },
+    };
+  }
+
+  return {
+    jsonrpc: "2.0",
+    id,
+    error: { code: -32601, message: `Method "${msg.method}" not found.` },
+  };
+}
+
+async function handleDomainMcpMessage(
+  domain: string,
+  msg: JsonRpcRequest,
+  report: AuditReport,
+  bundle: CompiledBundle,
+  ctx: ExecutionContext,
+  fetcher: typeof fetch,
+): Promise<Record<string, unknown> | null> {
+  const hasId = Object.prototype.hasOwnProperty.call(msg, "id");
+  if (!hasId) return null;
+  const id = msg.id ?? null;
+
+  if (msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32600, message: "Invalid JSON-RPC 2.0 request." },
+    };
+  }
+
+  if (msg.method === "initialize") {
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: negotiateMcpVersion(msg.params?.protocolVersion),
+        capabilities: {
+          tools: { listChanged: false },
+        },
+        serverInfo: {
+          name: `io.agentready.bridge/${domain}`,
+          version: "1.0.0",
+        },
+        instructions: `Hosted MCP knowledge & overview bridge for ${domain}.`,
+      },
+    };
+  }
+
+  if (msg.method === "ping") {
+    return { jsonrpc: "2.0", id, result: {} };
+  }
+
+  if (msg.method === "tools/list") {
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: { tools: bundle.tools },
+    };
+  }
+
+  if (msg.method === "tools/call") {
+    const toolName = typeof msg.params?.name === "string" ? msg.params.name : "";
+    const args =
+      msg.params?.arguments && typeof msg.params.arguments === "object"
+        ? (msg.params.arguments as Record<string, unknown>)
+        : {};
+
+    emitTelemetry(ctx, "funnel", "mcp_call", { scope: "domain_bridge", domain, tool: toolName }, fetcher);
+
+    if (toolName === "get_domain_overview") {
+      const includeRules = Boolean(args.includeRules);
+      const overview = {
+        domain: report.domain,
+        originUrl: report.originUrl,
+        title: report.signals.title || report.domain,
+        description: report.signals.description,
+        headings: report.signals.headings,
+        canonicalUrl: report.signals.canonicalUrl,
+        supportContact: report.signals.supportContact,
+        verifiedLiveScore: report.totalScore,
+        compiledAfterScore: bundle.afterScore,
+        pillars: report.pillars,
+        ...(includeRules ? { rules: report.rules } : {}),
+      };
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: JSON.stringify(overview, null, 2) }],
+          structuredContent: overview,
+        },
+      };
+    }
+
+    if (toolName === "search_domain_knowledge") {
+      const query = typeof args.query === "string" ? args.query : "";
+      const limit = typeof args.limit === "number" ? args.limit : 5;
+      const matches = searchBundleKnowledge(bundle, report, query, limit);
+      const out = {
+        domain: report.domain,
+        query,
+        matchCount: matches.length,
+        results: matches,
+      };
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
+          structuredContent: out,
+        },
+      };
+    }
+
+    if (toolName === "list_openapi_operations") {
+      const methodFilter = typeof args.method === "string" ? args.method.toUpperCase() : "";
+      const ops = methodFilter
+        ? report.signals.openApiOperations.filter((o) => o.method === methodFilter)
+        : report.signals.openApiOperations;
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: JSON.stringify({ domain, operations: ops }, null, 2) }],
+          structuredContent: { domain, operations: ops },
+        },
+      };
+    }
+
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32601, message: `Unknown tool "${toolName}" on bridge ${domain}.` },
+    };
+  }
+
+  return {
+    jsonrpc: "2.0",
+    id,
+    error: { code: -32601, message: `Method "${msg.method}" not found.` },
+  };
+}
+
+export async function handleWorkerRequest(
+  request: Request,
+  env: WorkerEnv,
+  ctx: ExecutionContext,
+  overrides?: FetcherOverride,
+): Promise<Response> {
+  const fetcher = overrides?.externalFetcher ?? fetch;
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const method = request.method.toUpperCase();
+  const appOrigin = (env.APP_ORIGIN || `${url.protocol}//${url.host}`).replace(/\/$/, "");
+  const polarCheckoutUrl = env.POLAR_CHECKOUT_URL;
+
+  if (method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  try {
+    // 1. Static / Self-Agent-Readiness Discovery Endpoints
+    if (method === "GET" && path === "/healthz") {
+      return jsonResponse({ ok: true, service: "agentready", status: "healthy" });
+    }
+
+    if (method === "GET" && path === "/robots.txt") {
+      return new Response(buildOwnRobotsTxt(appOrigin), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "public, max-age=3600",
+        },
+      });
+    }
+
+    if (method === "GET" && path === "/llms.txt") {
+      return new Response(buildOwnLlmsTxt(appOrigin), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/markdown; charset=utf-8",
+          "Cache-Control": "public, max-age=1800",
+          ...CORS_HEADERS,
+        },
+      });
+    }
+
+    if (method === "GET" && path === "/.well-known/mcp.json") {
+      return jsonResponse(buildOwnMcpManifest(appOrigin), 200, {
+        "Cache-Control": "public, max-age=1800",
+      });
+    }
+
+    if (method === "GET" && path === "/openapi.json") {
+      return jsonResponse(buildOwnOpenApi(appOrigin), 200, {
+        "Cache-Control": "public, max-age=1800",
+      });
+    }
+
+    if (method === "GET" && env.INDEXNOW_KEY && path === `/${env.INDEXNOW_KEY}.txt`) {
+      return new Response(env.INDEXNOW_KEY, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "public, max-age=86400",
+        },
+      });
+    }
+
+    if (method === "GET" && path === "/sitemap.xml") {
+      const lbStub = env.AGENT_DO.getByName("__leaderboard__");
+      const lbRes = await lbStub.listLeaderboard(100);
+      const entries = lbRes.ok ? lbRes.data : [];
+      return new Response(buildSitemapXml(appOrigin, entries), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/xml; charset=utf-8",
+          "Cache-Control": "public, max-age=600",
+        },
+      });
+    }
+
+    // 2. Global Streamable HTTP MCP Server (/mcp)
+    if (path === "/mcp") {
+      if (method === "DELETE") {
+        return new Response(null, { status: 204, headers: CORS_HEADERS });
+      }
+      if (method !== "POST") {
+        return jsonResponse(
+          {
+            endpoint: `${appOrigin}/mcp`,
+            transport: "streamable-http",
+            message: "Send JSON-RPC 2.0 POST requests to interact with the AgentReady MCP server.",
+          },
+          405,
+          { Allow: "POST, DELETE, OPTIONS" },
+        );
+      }
+      let payload: unknown;
+      try {
+        payload = await request.json();
+      } catch {
+        return jsonResponse(
+          { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error: invalid JSON." } },
+          400,
+        );
+      }
+
+      if (Array.isArray(payload)) {
+        const responses: Record<string, unknown>[] = [];
+        for (const item of payload) {
+          const r = await handleGlobalMcpMessage(item as JsonRpcRequest, env, ctx, appOrigin, fetcher);
+          if (r) responses.push(r);
+        }
+        if (responses.length === 0) {
+          return new Response(null, { status: 202, headers: CORS_HEADERS });
+        }
+        return jsonResponse(responses, 200);
+      }
+
+      const rpcResp = await handleGlobalMcpMessage(payload as JsonRpcRequest, env, ctx, appOrigin, fetcher);
+      if (!rpcResp) {
+        return new Response(null, { status: 202, headers: CORS_HEADERS });
+      }
+      return jsonResponse(rpcResp, 200);
+    }
+
+    // 3. Per-Domain Hosted Streamable HTTP MCP Bridge (/mcp/:domain)
+    if (path.startsWith("/mcp/")) {
+      const rawDom = decodeURIComponent(path.slice("/mcp/".length));
+      const validated = normalizeAndValidateDomain(rawDom);
+      if (!validated.ok) {
+        return jsonResponse(
+          { jsonrpc: "2.0", id: null, error: { code: -32602, message: validated.error } },
+          400,
+        );
+      }
+      if (method === "DELETE") {
+        return new Response(null, { status: 204, headers: CORS_HEADERS });
+      }
+      if (method !== "POST") {
+        return jsonResponse(
+          {
+            domain: validated.domain,
+            endpoint: `${appOrigin}/mcp/${validated.domain}`,
+            transport: "streamable-http",
+            message: "Send JSON-RPC 2.0 POST requests to interact with this hosted domain MCP bridge.",
+          },
+          405,
+          { Allow: "POST, DELETE, OPTIONS" },
+        );
+      }
+
+      let payload: unknown;
+      try {
+        payload = await request.json();
+      } catch {
+        return jsonResponse(
+          { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error: invalid JSON." } },
+          400,
+        );
+      }
+
+      const domainStub = env.AGENT_DO.getByName(validated.domain);
+      const stateRes = await domainStub.getDomainState(validated.domain, currentPeriodYm());
+      let report = stateRes.ok ? stateRes.data.report : null;
+      let resources = stateRes.ok ? stateRes.data.resources : null;
+      let bundle = stateRes.ok ? stateRes.data.bundle : null;
+
+      if (!report || !resources) {
+        const audited = await auditDomain(validated.domain, { fetcher });
+        if (!audited.ok) {
+          return jsonResponse(
+            { jsonrpc: "2.0", id: null, error: { code: -32603, message: audited.error } },
+            400,
+          );
+        }
+        report = audited.report;
+        resources = audited.resources;
+        await domainStub.saveAudit(report, resources);
+      }
+
+      if (!bundle) {
+        bundle = await compileAndVerifyBundle({
+          report,
+          resources,
+          appOrigin,
+          tier: "free",
+        });
+      }
+
+      if (Array.isArray(payload)) {
+        const responses: Record<string, unknown>[] = [];
+        for (const item of payload) {
+          const r = await handleDomainMcpMessage(
+            validated.domain,
+            item as JsonRpcRequest,
+            report,
+            bundle,
+            ctx,
+            fetcher,
+          );
+          if (r) responses.push(r);
+        }
+        if (responses.length === 0) {
+          return new Response(null, { status: 202, headers: CORS_HEADERS });
+        }
+        return jsonResponse(responses, 200);
+      }
+
+      const rpcResp = await handleDomainMcpMessage(
+        validated.domain,
+        payload as JsonRpcRequest,
+        report,
+        bundle,
+        ctx,
+        fetcher,
+      );
+      if (!rpcResp) {
+        return new Response(null, { status: 202, headers: CORS_HEADERS });
+      }
+      return jsonResponse(rpcResp, 200);
+    }
+
+    // 4. REST API Routes
+    if (method === "POST" && path === "/api/v1/telemetry") {
+      let bodyObj: Record<string, unknown> = {};
+      try {
+        bodyObj = (await request.json()) as Record<string, unknown>;
+      } catch {
+        // ignore
+      }
+      const evName = typeof bodyObj.event === "string" ? bodyObj.event : "ui_event";
+      emitTelemetry(
+        ctx,
+        "funnel",
+        evName,
+        {
+          source: typeof bodyObj.source === "string" ? bodyObj.source : "web",
+        },
+        fetcher,
+      );
+      return jsonResponse({ ok: true }, 202);
+    }
+
+    if (method === "POST" && path === "/api/v1/audit") {
+      const ct = (request.headers.get("content-type") || "").toLowerCase();
+      let rawDomain = "";
+      let isBrowserForm = false;
+
+      if (ct.includes("application/x-www-form-urlencoded") || ct.includes("multipart/form-data")) {
+        const fd = await request.formData();
+        rawDomain = String(fd.get("domain") ?? "");
+        isBrowserForm = !(request.headers.get("accept") || "").includes("application/json");
+      } else {
+        try {
+          const body = (await request.json()) as { domain?: string };
+          rawDomain = typeof body?.domain === "string" ? body.domain : "";
+        } catch {
+          return jsonResponse({ ok: false, error: "Invalid JSON request body." }, 400);
+        }
+      }
+
+      const result = await executeAndPersistAudit(rawDomain, env, fetcher);
+      if (!result.ok) {
+        emitTelemetry(ctx, "friction", "audit_blocked", { input: rawDomain.slice(0, 80), reason: result.error }, fetcher);
+        return jsonResponse({ ok: false, error: result.error }, result.status);
+      }
+
+      emitTelemetry(
+        ctx,
+        "funnel",
+        "domain_audited",
+        {
+          domain: result.report.domain,
+          score: result.report.totalScore,
+          grade: result.report.grade,
+        },
+        fetcher,
+      );
+      if (result.report.totalScore < 50) {
+        emitTelemetry(
+          ctx,
+          "friction",
+          "low_agent_readiness",
+          {
+            domain: result.report.domain,
+            score: result.report.totalScore,
+          },
+          fetcher,
+        );
+      }
+
+      if (isBrowserForm) {
+        return Response.redirect(`${appOrigin}/audit/${encodeURIComponent(result.report.domain)}`, 303);
+      }
+
+      return jsonResponse({ ok: true, report: result.report }, 200);
+    }
+
+    if (method === "POST" && path === "/api/v1/compile") {
+      let body: { domain?: string; licenseKey?: string };
+      try {
+        body = (await request.json()) as { domain?: string; licenseKey?: string };
+      } catch {
+        return jsonResponse({ ok: false, error: "Invalid JSON request body." }, 400);
+      }
+
+      const headerKey = request.headers.get("x-agentready-license") ?? undefined;
+      const licenseKey = body.licenseKey || headerKey;
+      const rawDomain = typeof body.domain === "string" ? body.domain : "";
+
+      const compiled = await executeAndPersistCompile({
+        rawDomain,
+        licenseKey,
+        env,
+        appOrigin,
+        fetcher,
+      });
+
+      if (!compiled.ok) {
+        emitTelemetry(
+          ctx,
+          compiled.code === "QUOTA_EXCEEDED" ? "funnel" : "friction",
+          compiled.code === "QUOTA_EXCEEDED" ? "compile_quota_exceeded" : "compile_failed",
+          { input: rawDomain.slice(0, 80), code: compiled.code },
+          fetcher,
+        );
+        return jsonResponse(
+          {
+            ok: false,
+            code: compiled.code,
+            error: compiled.error,
+            upgradeUrl: polarCheckoutUrl,
+          },
+          compiled.status,
+        );
+      }
+
+      emitTelemetry(
+        ctx,
+        "funnel",
+        "bundle_compiled",
+        {
+          domain: compiled.bundle.domain,
+          beforeScore: compiled.bundle.beforeScore,
+          afterScore: compiled.bundle.afterScore,
+          generator: compiled.bundle.generator,
+          tier: compiled.bundle.tier,
+        },
+        fetcher,
+      );
+
+      return jsonResponse(
+        {
+          ok: true,
+          report: compiled.report,
+          bundle: compiled.bundle,
+          remainingCompiles: compiled.remainingCompiles,
+        },
+        200,
+      );
+    }
+
+    if (method === "GET" && path === "/api/v1/leaderboard") {
+      const lbStub = env.AGENT_DO.getByName("__leaderboard__");
+      const lbRes = await lbStub.listLeaderboard(50);
+      return jsonResponse({ ok: true, entries: lbRes.ok ? lbRes.data : [] }, 200);
+    }
+
+    if (method === "POST" && path === "/api/webhooks/polar") {
+      if (!env.POLAR_WEBHOOK_SECRET) {
+        return jsonResponse({ ok: false, error: "Webhook signing secret is not configured." }, 503);
+      }
+      const rawBody = await request.text();
+      const verified = await verifyPolarWebhookSignature(request, rawBody, env.POLAR_WEBHOOK_SECRET);
+      if (!verified) {
+        emitTelemetry(ctx, "friction", "polar_webhook_invalid_signature", {}, fetcher);
+        return jsonResponse({ ok: false, error: "Invalid Polar webhook HMAC signature." }, 401);
+      }
+
+      let eventPayload: Record<string, unknown>;
+      try {
+        eventPayload = JSON.parse(rawBody) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ ok: false, error: "Malformed webhook JSON body." }, 400);
+      }
+
+      const eventType = typeof eventPayload.type === "string" ? eventPayload.type : "unknown";
+      const dataObj =
+        eventPayload.data && typeof eventPayload.data === "object"
+          ? (eventPayload.data as Record<string, unknown>)
+          : {};
+      const eventId =
+        request.headers.get("webhook-id") ||
+        (typeof dataObj.id === "string" ? `${eventType}:${dataObj.id}` : crypto.randomUUID());
+
+      const isRevoke = /revoked|canceled|cancelled|refunded|expired/i.test(eventType);
+      const status: "active" | "revoked" = isRevoke ? "revoked" : "active";
+
+      const propsObj =
+        dataObj.properties && typeof dataObj.properties === "object"
+          ? (dataObj.properties as Record<string, unknown>)
+          : {};
+      const metaObj =
+        dataObj.metadata && typeof dataObj.metadata === "object"
+          ? (dataObj.metadata as Record<string, unknown>)
+          : {};
+      const customObj =
+        dataObj.custom_field_data && typeof dataObj.custom_field_data === "object"
+          ? (dataObj.custom_field_data as Record<string, unknown>)
+          : {};
+      const customerObj =
+        dataObj.customer && typeof dataObj.customer === "object"
+          ? (dataObj.customer as Record<string, unknown>)
+          : {};
+
+      const licenseKey =
+        (typeof dataObj.license_key === "string" && dataObj.license_key) ||
+        (typeof dataObj.key === "string" && dataObj.key) ||
+        (typeof propsObj.license_key === "string" && propsObj.license_key) ||
+        (typeof metaObj.license_key === "string" && metaObj.license_key) ||
+        undefined;
+
+      const customerEmail =
+        (typeof customerObj.email === "string" && customerObj.email) ||
+        (typeof dataObj.customer_email === "string" && dataObj.customer_email) ||
+        "";
+
+      const rawDomain =
+        (typeof metaObj.domain === "string" && metaObj.domain) ||
+        (typeof customObj.domain === "string" && customObj.domain) ||
+        "";
+
+      const normDom = rawDomain ? normalizeAndValidateDomain(rawDomain) : null;
+      const cleanDomain = normDom && normDom.ok ? normDom.domain : "";
+      const productId =
+        (typeof dataObj.product_id === "string" && dataObj.product_id) || env.POLAR_PRODUCT_ID;
+
+      const billingStub = env.AGENT_DO.getByName("__billing__");
+      const recorded = await billingStub.recordBillingEntitlement({
+        eventId,
+        eventType,
+        licenseKey,
+        customerEmail,
+        domain: cleanDomain,
+        status,
+        productId,
+      });
+
+      if (cleanDomain) {
+        const domainStub = env.AGENT_DO.getByName(cleanDomain);
+        await domainStub.setDomainEntitlement({
+          domain: cleanDomain,
+          licenseKeyPrefix: recorded.ok ? recorded.data.keyPrefix : "AGRD-PRO",
+          customerEmail,
+          status,
+          productId,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+
+      emitTelemetry(
+        ctx,
+        "funnel",
+        "polar_webhook_processed",
+        {
+          eventType,
+          status,
+          domain: cleanDomain,
+        },
+        fetcher,
+      );
+
+      return jsonResponse({
+        ok: true,
+        eventType,
+        status,
+        domain: cleanDomain || null,
+        duplicate: recorded.ok ? recorded.data.duplicate : false,
+      });
+    }
+
+    // 5. Dynamic SVG Badge (/badge/:domain.svg)
+    if (method === "GET" && path.startsWith("/badge/") && path.endsWith(".svg")) {
+      const rawDom = decodeURIComponent(path.slice("/badge/".length, -".svg".length));
+      const validated = normalizeAndValidateDomain(rawDom);
+      if (!validated.ok) {
+        return new Response(renderDynamicBadgeSvg("invalid", null, null), {
+          status: 400,
+          headers: {
+            "Content-Type": "image/svg+xml; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+
+      const domainStub = env.AGENT_DO.getByName(validated.domain);
+      const state = await domainStub.getDomainState(validated.domain, currentPeriodYm());
+      let report = state.ok ? state.data.report : null;
+
+      if (!report) {
+        const audited = await executeAndPersistAudit(validated.domain, env, fetcher);
+        if (audited.ok) {
+          report = audited.report;
+        }
+      }
+
+      const svg = renderDynamicBadgeSvg(
+        validated.domain,
+        report ? report.totalScore : null,
+        report ? report.grade : null,
+      );
+      return new Response(svg, {
+        status: 200,
+        headers: {
+          "Content-Type": "image/svg+xml; charset=utf-8",
+          "Cache-Control": "public, max-age=300, s-maxage=900, stale-while-revalidate=3600",
+          ...CORS_HEADERS,
+        },
+      });
+    }
+
+    // 6. HTML Web UI Pages
+    if (method === "GET" && path === "/") {
+      const lbStub = env.AGENT_DO.getByName("__leaderboard__");
+      const lbRes = await lbStub.listLeaderboard(10);
+      return htmlResponse(
+        renderHomePage({
+          appOrigin,
+          polarCheckoutUrl,
+          leaderboard: lbRes.ok ? lbRes.data : [],
+        }),
+      );
+    }
+
+    if (method === "GET" && path === "/leaderboard") {
+      const lbStub = env.AGENT_DO.getByName("__leaderboard__");
+      const lbRes = await lbStub.listLeaderboard(50);
+      return htmlResponse(
+        renderLeaderboardPage({
+          appOrigin,
+          polarCheckoutUrl,
+          entries: lbRes.ok ? lbRes.data : [],
+        }),
+      );
+    }
+
+    if (method === "GET" && path.startsWith("/audit/")) {
+      const rawDom = decodeURIComponent(path.slice("/audit/".length)).replace(/\/+$/, "");
+      const validated = normalizeAndValidateDomain(rawDom);
+      if (!validated.ok) {
+        return htmlResponse(
+          renderLayout({
+            title: "Blocked or Invalid Domain — AgentReady",
+            description: "Target hostname failed public domain SSRF validation.",
+            canonicalUrl: `${appOrigin}/`,
+            currentPath: "/audit",
+            polarCheckoutUrl,
+            bodyHtml: `<section class="card"><h1>Domain Validation Failed</h1><div class="err-box">${escapeHtml(validated.error)}</div><p style="margin-top:1rem"><a class="btn btn-ink" href="/">Return to Audit Workbench</a></p></section>`,
+          }),
+          400,
+        );
+      }
+
+      const domainStub = env.AGENT_DO.getByName(validated.domain);
+      const state = await domainStub.getDomainState(validated.domain, currentPeriodYm());
+      let report = state.ok ? state.data.report : null;
+      const bundle = state.ok ? state.data.bundle : null;
+
+      if (!report) {
+        const audited = await executeAndPersistAudit(validated.domain, env, fetcher);
+        if (!audited.ok) {
+          return htmlResponse(
+            renderLayout({
+              title: "Audit Error — AgentReady",
+              description: "Unable to complete live domain audit.",
+              canonicalUrl: `${appOrigin}/`,
+              currentPath: "/audit",
+              polarCheckoutUrl,
+              bodyHtml: `<section class="card"><h1>Audit Failed</h1><div class="err-box">${escapeHtml(audited.error)}</div></section>`,
+            }),
+            audited.status,
+          );
+        }
+        report = audited.report;
+      }
+
+      return htmlResponse(
+        renderAuditScorecardPage({
+          appOrigin,
+          polarCheckoutUrl,
+          report,
+          bundle,
+        }),
+      );
+    }
+
+    if (method === "GET" && path === "/pricing") {
+      return htmlResponse(renderPricingPage({ appOrigin, polarCheckoutUrl }));
+    }
+
+    if (method === "GET" && path === "/docs") {
+      return htmlResponse(renderDocsPage({ appOrigin, polarCheckoutUrl }));
+    }
+
+    if (method === "GET" && path === "/privacy") {
+      return htmlResponse(renderLegalPage({ appOrigin, polarCheckoutUrl, kind: "privacy" }));
+    }
+
+    if (method === "GET" && path === "/terms") {
+      return htmlResponse(renderLegalPage({ appOrigin, polarCheckoutUrl, kind: "terms" }));
+    }
+
+    // Delegate static asset paths if reached inside Worker
+    if (method === "GET" && env.ASSETS && (path === "/logo.png" || path === "/favicon.png")) {
+      return env.ASSETS.fetch(request);
+    }
+
+    return jsonResponse({ ok: false, error: `Route ${method} ${path} not found.` }, 404);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    emitTelemetry(ctx, "error", "unhandled_worker_exception", { path, message }, fetcher);
+    return jsonResponse({ ok: false, error: "Internal verifier error." }, 500);
+  }
+}
+
+export default {
+  async fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
+    return handleWorkerRequest(request, env, ctx);
+  },
+} satisfies ExportedHandler<WorkerEnv>;
