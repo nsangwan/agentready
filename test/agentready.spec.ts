@@ -108,6 +108,8 @@ async function invokeWorker(
   const ctx = createExecutionContext();
   const testEnv = {
     ...env,
+    // Exercise the deterministic compiler fallback without calling remote Workers AI.
+    AI: { async run() { return { response: "" }; } } as unknown as Env["AI"],
     ...(options?.polarSecret ? { POLAR_WEBHOOK_SECRET: options.polarSecret } : {}),
   };
   const res = await handleWorkerRequest(request, testEnv, ctx, {
@@ -573,7 +575,11 @@ describe("4. Public Scorecards, Dynamic SVG Badges & Leaderboard UI", () => {
     const html = await res.text();
     expect(html).toContain('src="https://ops.preps.in/beacon.js" data-app="agentready"');
     expect(html).toContain("https://buy.polar.sh/polar_cl_1fmaBRsouwWWV63Cnj7PH6WjH7gncyPkGtsPM1SE7ps");
-    expect(html).toContain('data-sample-domain="cloudflare.com"');
+    for (const domain of ["stripe.com", "linear.app", "cloudflare.com", "vercel.com", "supabase.com", "polar.sh"]) {
+      expect(html).toContain(`data-sample-domain="${domain}"`);
+    }
+    expect(html).toContain('runFlow(false, "sample")');
+    expect(html).toContain('data-upgrade-cta="post-audit-scorecard"');
     expect(html).not.toContain("background-clip: text");
   });
 
@@ -590,7 +596,9 @@ describe("4. Public Scorecards, Dynamic SVG Badges & Leaderboard UI", () => {
     const res = await SELF.fetch("https://agentready.preps.in/audit/scorecard-demo.io");
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain("scorecard-demo.io");
+    expect(html).toContain("https://agentready.preps.in/mcp/scorecard-demo.io");
+    expect(html).toContain('data-upgrade-cta="post-audit-scorecard"');
+    expect(html).toContain("Weekly drift alerts");
     expect(html).toContain("AR-01");
     expect(html).toContain("AR-25");
     expect(html).toContain("/badge/scorecard-demo.io.svg");
@@ -724,6 +732,20 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     const compileBody = (await compileRpc.json()) as {
       result: { structuredContent: { afterScore: number; hostedMcpEndpoint: string } };
     };
+    for (const response of [auditBody, compileBody]) {
+      expect(response.result.structuredContent).toMatchObject({
+        proUpgrade: {
+          plan: "AgentReady Pro ($99/mo)",
+          hostedMcpBridgeUrl: "https://agentready.preps.in/mcp/mcp-target.io",
+          deliverables: [expect.stringContaining("Streamable HTTP"), expect.stringContaining("25 rules"), expect.stringContaining("Unlimited")],
+          checkoutUrl: env.POLAR_CHECKOUT_URL,
+        },
+      });
+    }
+    const page = await SELF.fetch("https://agentready.preps.in/audit/mcp-target.io");
+    const html = await page.text();
+    expect(html).toContain('id="compiled-llms-code"');
+    expect(html).toContain(`href="${env.POLAR_CHECKOUT_URL}" data-upgrade-cta="post-audit-scorecard"`);
     expect(compileBody.result.structuredContent.afterScore).toBe(96);
     expect(compileBody.result.structuredContent.hostedMcpEndpoint).toBe(
       "https://agentready.preps.in/mcp/mcp-target.io",
@@ -1086,6 +1108,17 @@ describe("ops ingest payloads", () => {
     ]);
   });
 
+  it("intercepts default Worker fetches to ops inside Miniflare", async () => {
+    const response = await fetch("https://ops.preps.in/v1/ingest", { method: "OPTIONS" });
+    expect(response.headers.get("X-Test-Outbound")).toBe("intercepted");
+    expect(response.status).toBe(202);
+  });
+
+  it("records a preset audit as one sample run", async () => {
+    const { events } = await post("/api/v1/audit", { domain: "stripe.com", source: "sample" });
+    expect(events).toEqual([expect.objectContaining({ body: expect.objectContaining({ stage: "sample_run" }) })]);
+  });
+
   it("counts a low-scoring third-party audit as a real run only", async () => {
     const route = "/api/v1/audit";
     const { response, events } = await post(route, { domain: "low-score.example.org" });
@@ -1154,5 +1187,34 @@ describe("ops ingest payloads", () => {
     });
     expect(response.status).toBe(200);
     expect(events).toStrictEqual([]);
+  });
+});
+
+describe("diagnostic discovery", () => {
+  const origin = "https://agentready.preps.in";
+
+  it("returns the plain text IndexNow verification key", async () => {
+    const key = "a6e774ead72026f192b4c8d1e3a5f092";
+    const res = await SELF.fetch(`${origin}/${key}.txt`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toMatch(/^text\/plain/);
+    expect(await res.text()).toBe(key);
+  });
+
+  it.each([
+    ["/llms-txt-validator", "soft-404", "AR-11", "AR-16"],
+    ["/ai-crawler-robots-txt-checker", "OAI-SearchBot", "AR-01", "AR-05"],
+    ["/mcp-server-discovery-checker", "JSON-RPC 2.0", "AR-21", "AR-25"],
+  ])("exposes %s with focused rules, live samples and discovery links", async (path, keyword, first, last) => {
+    const res = await SELF.fetch(origin + path);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(`rel="canonical" href="${origin}${path}"`);
+    for (const term of [keyword, first, last, 'data-sample-domain="stripe.com"', 'runFlow(false, "sample")']) {
+      expect(html).toContain(term);
+    }
+    for (const file of ["/sitemap.xml", "/llms.txt"]) {
+      expect(await (await SELF.fetch(origin + file)).text()).toContain(origin + path);
+    }
   });
 });

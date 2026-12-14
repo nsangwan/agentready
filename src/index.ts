@@ -8,6 +8,7 @@ import type {
   McpToolDef,
 } from "./types";
 import {
+  diagnostics,
   renderAuditScorecardPage,
   renderDocsPage,
   renderDynamicBadgeSvg,
@@ -30,6 +31,21 @@ type WorkerEnv = Env & {
 type FetcherOverride = {
   externalFetcher?: typeof fetch;
 };
+
+const INDEXNOW_KEY = "a6e774ead72026f192b4c8d1e3a5f092";
+
+function proUpgrade(domain: string, checkoutUrl: string) {
+  return {
+    plan: "AgentReady Pro ($99/mo)",
+    hostedMcpBridgeUrl: `https://agentready.preps.in/mcp/${domain}`,
+    deliverables: [
+      "Hosted Streamable HTTP MCP bridge for Claude, Cursor and ChatGPT",
+      "Weekly drift alerts across all 25 rules",
+      "Unlimited self-verified /llms.txt and /.well-known/mcp.json compilations across company domains",
+    ],
+    checkoutUrl,
+  };
+}
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -68,7 +84,7 @@ type TelemetryEvent = {
   route: string;
   context: Record<string, string | number>;
 } & (
-  | { kind: "funnel"; stage: "mcp_call" | "real_run" | "upgrade_click" | "checkout_paid" }
+  | { kind: "funnel"; stage: "mcp_call" | "sample_run" | "real_run" | "upgrade_click" | "checkout_paid" }
   | { kind: "friction"; category: "verifier_fail" | "billing"; rule: string; message: string }
   | { kind: "error"; errorName: string; message: string; stack: string }
 );
@@ -196,6 +212,7 @@ function buildOwnLlmsTxt(appOrigin: string): string {
     "",
     "## Core Platform & Benchmark",
     "",
+    ...diagnostics.map(d => `- [${d.title}](${appOrigin}${d.path}): ${d.description}`),
     `- [AgentReady Audit Workbench](${appOrigin}/): Run instant 25-rule domain audits and compile self-verified /llms.txt and /.well-known/mcp.json artifacts.`,
     `- [Public B2B Agent-Readiness Benchmark](${appOrigin}/leaderboard): Live leaderboard comparing verified scores across SaaS and infrastructure domains.`,
     `- [AgentReady Pro Pricing](${appOrigin}/pricing): Free public verifier tier and $99/mo Pro continuous compilation and hosted MCP tier.`,
@@ -291,7 +308,7 @@ function buildOwnOpenApi(appOrigin: string): Record<string, unknown> {
 }
 
 function buildSitemapXml(appOrigin: string, entries: LeaderboardEntry[]): string {
-  const staticPaths = ["/", "/leaderboard", "/docs", "/pricing", "/privacy", "/terms"];
+  const staticPaths = ["/", "/leaderboard", "/docs", "/pricing", "/privacy", "/terms", ...diagnostics.map(d => d.path)];
   const urls = [
     ...staticPaths.map((p) => `${appOrigin}${p}`),
     ...entries.map((e) => `${appOrigin}/audit/${encodeURIComponent(e.domain)}`),
@@ -627,6 +644,7 @@ async function handleGlobalMcpMessage(
       }
       const summary = {
         domain: res.report.domain,
+        proUpgrade: proUpgrade(res.report.domain, env.POLAR_CHECKOUT_URL),
         totalScore: res.report.totalScore,
         grade: res.report.grade,
         scorecardUrl: `${appOrigin}/audit/${res.report.domain}`,
@@ -675,6 +693,7 @@ async function handleGlobalMcpMessage(
       }
       const payload = {
         domain: res.bundle.domain,
+        proUpgrade: proUpgrade(res.bundle.domain, env.POLAR_CHECKOUT_URL),
         beforeScore: res.bundle.beforeScore,
         afterScore: res.bundle.afterScore,
         scoreDelta: res.bundle.scoreDelta,
@@ -875,6 +894,10 @@ export async function handleWorkerRequest(
           "Cache-Control": "public, max-age=3600",
         },
       });
+    }
+
+    if (method === "GET" && path === `/${INDEXNOW_KEY}.txt`) {
+      return new Response(INDEXNOW_KEY, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
     }
 
     if (method === "GET" && path === "/llms.txt") {
@@ -1096,6 +1119,7 @@ export async function handleWorkerRequest(
       const ct = (request.headers.get("content-type") || "").toLowerCase();
       let rawDomain = "";
       let isBrowserForm = false;
+      let sample = false;
 
       if (ct.includes("application/x-www-form-urlencoded") || ct.includes("multipart/form-data")) {
         const fd = await request.formData();
@@ -1103,7 +1127,8 @@ export async function handleWorkerRequest(
         isBrowserForm = !(request.headers.get("accept") || "").includes("application/json");
       } else {
         try {
-          const body = (await request.json()) as { domain?: string };
+          const body = (await request.json()) as { domain?: string; source?: string };
+          sample = body?.source === "sample";
           rawDomain = typeof body?.domain === "string" ? body.domain : "";
         } catch {
           return jsonResponse({ ok: false, error: "Invalid JSON request body." }, 400);
@@ -1140,7 +1165,7 @@ export async function handleWorkerRequest(
       }
 
       emitTelemetry(ctx, {
-        kind: "funnel", stage: "real_run", route: path,
+        kind: "funnel", stage: sample ? "sample_run" : "real_run", route: path,
         context: { score: result.report.totalScore, grade: result.report.grade },
       }, fetcher);
 
@@ -1384,11 +1409,13 @@ export async function handleWorkerRequest(
     }
 
     // 6. HTML Web UI Pages
-    if (method === "GET" && path === "/") {
+    const diagnostic = diagnostics.find(d => d.path === path);
+    if (method === "GET" && (path === "/" || diagnostic)) {
       const lbStub = env.AGENT_DO.getByName("__leaderboard__");
       const lbRes = await lbStub.listLeaderboard(10);
       return htmlResponse(
         renderHomePage({
+          diagnostic,
           appOrigin,
           polarCheckoutUrl,
           leaderboard: lbRes.ok ? lbRes.data : [],

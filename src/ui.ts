@@ -38,7 +38,7 @@ p,li{text-wrap:pretty}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88rem}
 .wrap{max-width:1120px;margin:0 auto;padding:0 1.25rem}
 .hdr{border-bottom:1px solid var(--line);background:var(--surface)}
-.hdr-in{display:flex;align-items:center;justify-content:space-between;gap:1rem;min-height:64px;flex-wrap:wrap;padding:.5rem 0}
+.hdr-in{display:flex;align-items:center;justify-content:space-between;gap:1rem;min-height:64px;flex-wrap:wrap;padding-block:.5rem}
 .brand{display:inline-flex;align-items:center;gap:.65rem;text-decoration:none;color:var(--ink);font-weight:700;font-size:1.08rem;min-height:40px}
 .brand img{width:32px;height:32px;border-radius:7px;outline:1px solid rgba(0,0,0,0.1);outline-offset:-1px}
 .nav{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap}
@@ -55,6 +55,13 @@ p,li{text-wrap:pretty}
 main{padding:2.5rem 0 4rem}
 .card{background:var(--surface);border-radius:16px;padding:1.25rem;box-shadow:0 1px 2px rgba(17,17,16,.05),0 0 0 1px rgba(17,17,16,.09)}
 .card+.card{margin-top:1.25rem}
+#live-result-mount{overflow-wrap:anywhere;scroll-margin-top:1rem}
+@media(max-width:600px){
+  .hdr-in{gap:.25rem}
+  .audit-form>*{width:100%;min-width:0}
+  .hero{grid-template-columns:minmax(0,1fr)}
+}
+.pro-panel{margin-top:1.25rem;padding:1rem;background:var(--muted-bg);border-radius:12px;overflow-wrap:anywhere}
 .hero{display:grid;gap:1.5rem;margin-bottom:2rem}
 .hero h1{font-size:clamp(1.85rem,3.4vw,2.65rem)}
 .lead{font-size:1.06rem;color:var(--ink-2);max-width:74ch;margin:0}
@@ -298,19 +305,74 @@ export function renderDynamicBadgeSvg(domain: string, score: number | null, grad
 </svg>`;
 }
 
+export const diagnostics = [
+  {
+    path: "/llms-txt-validator",
+    title: "llms.txt Validator",
+    description: "Check /llms.txt syntax before publishing. Catch HTML soft-404 responses, missing Markdown structure and files over the size budget.",
+    first: 11,
+    checks: [
+      "Serve /llms.txt as plain text or Markdown with HTTP 200. A fallback HTML page can hide a missing file.",
+      "Start with one H1 naming your product, such as # Acme.",
+      "Add a blockquote summary starting with > so readers know what the links cover.",
+      "Group resources under H2 headings such as ## Documentation.",
+      "Use Markdown links with absolute URLs, such as [Guide](https://example.com/guide).",
+      "Keep the file under 32 KB. Link to long guides instead of embedding them.",
+    ],
+  },
+  {
+    path: "/ai-crawler-robots-txt-checker",
+    title: "AI Crawler robots.txt Checker",
+    description: "See whether robots.txt lets GPTBot, OAI-SearchBot, ClaudeBot and PerplexityBot reach your homepage. Check access after a site migration or a change to crawler policy.",
+    first: 1,
+    checks: [
+      "Check whether /robots.txt is reachable at the site root.",
+      "Compare GPTBot and OAI-SearchBot permissions. One can be blocked while the other has access.",
+      "Check whether ClaudeBot can crawl the homepage.",
+      "Review PerplexityBot and Google-Extended directives separately from OpenAI access.",
+      "Look for a Sitemap directive that points crawlers to public pages.",
+    ],
+  },
+  {
+    path: "/mcp-server-discovery-checker",
+    title: "MCP Server Discovery Checker",
+    description: "Can a client find your Streamable HTTP MCP server? Check /.well-known/mcp.json and the discovery metadata clients need before sending a JSON-RPC 2.0 request.",
+    first: 21,
+    checks: [
+      "Fetch /.well-known/mcp.json and check that the response parses as JSON.",
+      "Look for a server URL and a Streamable HTTP transport declaration.",
+      "Check CORS headers for browser clients fetching discovery files.",
+      "Look for tool descriptions or API operations that tell agents what they can call.",
+      "Check for support or authentication contact details. The audit inspects published metadata without invoking remote tools.",
+    ],
+  },
+];
+
+function renderProPanel(domain: string, checkout: string): string {
+  return `<aside class="pro-panel">
+    <h3>AgentReady Pro for <span data-domain>${escapeHtml(domain)}</span> · $99/mo</h3>
+    <p>Connect Claude, Cursor and ChatGPT to your hosted Streamable HTTP MCP bridge<br>
+      <code data-bridge>https://agentready.preps.in/mcp/${escapeHtml(domain)}</code></p>
+    <ul>
+      <li>Weekly drift alerts across all 25 rules catch robots.txt changes and client-side rendering regressions before AI citations drop.</li>
+      <li>Unlimited self-verified <code>/llms.txt</code> and <code>/.well-known/mcp.json</code> compilations across your company domains.</li>
+    </ul>
+    <a class="btn btn-sig" href="${escapeHtml(checkout)}" data-upgrade-cta="post-audit-scorecard">Upgrade to Pro via Polar — $99/mo</a>
+  </aside>`;
+}
+
 export function renderHomePage(opts: {
   appOrigin: string;
   polarCheckoutUrl: string;
   leaderboard: LeaderboardEntry[];
+  diagnostic?: typeof diagnostics[number];
 }): string {
-  const sampleDomains = [
-    "cloudflare.com",
-    "stripe.com",
-    "polar.sh",
-    "pistack.preps.in",
-    "clearinvoice.preps.in",
-    "agentready.preps.in",
-  ];
+  const diagnostic = opts.diagnostic;
+  const sampleDomains = ["stripe.com", "linear.app", "cloudflare.com", "vercel.com", "supabase.com", "polar.sh"];
+  const checks = diagnostic?.checks.map((text, index) => ({
+    id: "AR-" + String(diagnostic.first + index).padStart(2, "0"),
+    text,
+  })) ?? [];
 
   const sampleButtons = sampleDomains
     .map(
@@ -339,8 +401,9 @@ export function renderHomePage(opts: {
   const bodyHtml = `
     <section class="hero">
       <div>
-        <h1>Verify whether AI search crawlers and MCP agents can read, cite, and call your B2B domain</h1>
-        <p class="lead">Enter any public domain to execute 25 deterministic checks across AI crawler permissions, server-rendered HTML signal, llmstxt.org syntax, Schema.org entities, and Streamable HTTP Model Context Protocol discovery—then compile a self-verified <code>/llms.txt</code> and hosted MCP server in one click.</p>
+        <h1>${diagnostic?.title ?? "Can AI search read and cite your site?"}</h1>
+        <p class="lead">${diagnostic?.description ?? "Founders and DevRel teams can spot barriers to AI citations with 25 deterministic rules covering GPTBot, ClaudeBot and PerplexityBot access, server-rendered text ratio (SSR), /llms.txt, Schema.org JSON-LD and MCP discovery."}</p>
+        <p style="margin:.65rem 0 0">Pick a sample or enter your domain. In about 6 seconds, get a live score out of 100 and a report showing what to fix.</p>
       </div>
       <div class="card">
         <form id="workbench-form" class="audit-form" action="/api/v1/audit" method="post">
@@ -350,14 +413,20 @@ export function renderHomePage(opts: {
           <button id="compile-submit" type="button" class="btn btn-sig">${ICONS.bolt}<span>Audit + Compile Verified llms.txt &amp; MCP</span></button>
         </form>
         <div class="samples" aria-label="One-click sample domains">
-          <span>Test a live domain immediately:</span>
+          <span>Run a sample audit</span>
           ${sampleButtons}
         </div>
         <div id="workbench-status" aria-live="polite"></div>
       </div>
     </section>
 
-    <div id="live-result-mount"></div>
+    <template id="pro-template">${renderProPanel("", opts.polarCheckoutUrl)}</template>
+    <div id="live-result-mount" aria-live="polite"></div>
+
+    ${diagnostic ? `<section class="card">
+      <h2>What the ${diagnostic.title} checks</h2>
+      ${checks.map(({ id, text }) => `<p><strong class="mono">${id}</strong> ${escapeHtml(text)}</p>`).join("")}
+    </section>` : `
 
     <section class="card" aria-labelledby="pillars-heading">
       <h2 id="pillars-heading">Five deterministic verification pillars totaling 100 points</h2>
@@ -386,7 +455,12 @@ export function renderHomePage(opts: {
       </div>
     </section>
 
-    <section class="card" aria-labelledby="bench-heading">
+    `}
+
+    <nav class="card samples" aria-label="Diagnostic tools">
+      ${diagnostics.map(d => `<a class="chip" href="${d.path}">${d.title}</a>`).join("")}
+    </nav>
+    <section class="card" style="margin-top:1.25rem" aria-labelledby="bench-heading">
       <div class="score-hero" style="margin-bottom:1rem">
         <div>
           <h2 id="bench-heading" style="margin-bottom:.2rem">Live B2B Agent-Readiness Benchmark</h2>
@@ -439,9 +513,13 @@ export function renderHomePage(opts: {
           return d.innerHTML;
         }
 
-        async function runFlow(withCompile) {
+        var samples = document.querySelectorAll("[data-sample-domain]");
+        var focusRules = ${JSON.stringify(checks.map(c => c.id))};
+        async function runFlow(withCompile, source) {
+          if (auditBtn.disabled) return;
           var domain = (input.value || "").trim();
           if (!domain) { input.focus(); return; }
+          samples.forEach(function(btn) { btn.disabled = true; });
           auditBtn.disabled = true;
           compileBtn.disabled = true;
           statusEl.innerHTML = '<p style="margin:.75rem 0 0;font-weight:600">Probing live HTTPS endpoints (/ , /robots.txt, /sitemap.xml, /llms.txt, /.well-known/mcp.json, /openapi.json)...</p>';
@@ -451,7 +529,7 @@ export function renderHomePage(opts: {
             var res = await fetch(endpoint, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ domain: domain })
+              body: JSON.stringify({ domain: domain, source: source })
             });
             var data = await res.json();
             if (!res.ok || !data.ok) {
@@ -469,6 +547,11 @@ export function renderHomePage(opts: {
             html += '<div class="score-box num"><span class="score-big">' + rep.totalScore + '</span><span>/100</span><span class="grade-pill">Grade ' + esc(rep.grade) + '</span></div>';
             html += '</div>';
 
+            rep.rules.forEach(function(rule) {
+              if (focusRules.includes(rule.id)) {
+                html += '<p><strong>' + esc(rule.id) + ' · ' + esc(rule.status) + '</strong> ' + esc(rule.evidence) + '</p>';
+              }
+            });
             if (bun) {
               html += '<div class="diff-banner num" style="margin-top:1rem">';
               html += '<div><strong>Self-Verified Remediation Diff:</strong> Before <strong>' + bun.beforeScore + '/100 (' + esc(bun.beforeGrade) + ')</strong> &rarr; After <strong>' + bun.afterScore + '/100 (' + esc(bun.afterGrade) + ')</strong> (+' + bun.scoreDelta + ' pts verified across all 25 deterministic rules)</div>';
@@ -484,6 +567,14 @@ export function renderHomePage(opts: {
             }
             html += '</section>';
             mount.innerHTML = html;
+            var panel = document.getElementById("pro-template").content.cloneNode(true);
+            panel.querySelector("[data-domain]").textContent = rep.domain;
+            panel.querySelector("[data-bridge]").textContent += rep.domain;
+            var card = mount.firstElementChild;
+            card.insertBefore(panel, card.querySelector("#wb-llms")?.parentElement || null);
+            if (mount.getBoundingClientRect().top > window.innerHeight / 2) {
+              mount.scrollIntoView();
+            }
             var inlineBtn = document.getElementById("inline-compile-btn");
             if (inlineBtn) {
               inlineBtn.addEventListener("click", function() { runFlow(true); });
@@ -491,6 +582,7 @@ export function renderHomePage(opts: {
           } catch (err) {
             statusEl.innerHTML = '<div class="err-box">Network error while contacting edge verifier.</div>';
           } finally {
+            samples.forEach(function(btn) { btn.disabled = false; });
             auditBtn.disabled = false;
             compileBtn.disabled = false;
           }
@@ -503,10 +595,10 @@ export function renderHomePage(opts: {
         compileBtn.addEventListener("click", function() {
           runFlow(true);
         });
-        document.querySelectorAll("[data-sample-domain]").forEach(function(btn) {
+        samples.forEach(function(btn) {
           btn.addEventListener("click", function() {
             input.value = btn.getAttribute("data-sample-domain") || "";
-            runFlow(false);
+            runFlow(false, "sample");
           });
         });
       })();
@@ -514,11 +606,11 @@ export function renderHomePage(opts: {
   `;
 
   return renderLayout({
-    title: "AgentReady — 25-Rule Agent-Readiness Verifier, llms.txt Compiler & Hosted MCP Bridge",
-    description:
+    title: diagnostic ? diagnostic.title + " | AgentReady" : "AgentReady — 25-Rule Agent-Readiness Verifier, llms.txt Compiler & Hosted MCP Bridge",
+    description: diagnostic?.description ??
       "Audit any B2B domain across 25 deterministic AI crawler, SSR, llms.txt, JSON-LD, and MCP rules, and compile a self-verified llms.txt + hosted Streamable HTTP MCP server.",
-    canonicalUrl: `${opts.appOrigin}/`,
-    currentPath: "/",
+    canonicalUrl: opts.appOrigin + (diagnostic?.path ?? "/"),
+    currentPath: diagnostic?.path ?? "/",
     polarCheckoutUrl: opts.polarCheckoutUrl,
     bodyHtml,
   });
@@ -637,11 +729,13 @@ export function renderAuditScorecardPage(opts: {
         <h2 id="compiler-section-heading" style="margin:0">Verified llms.txt &amp; Hosted Streamable HTTP MCP Compiler</h2>
         <div style="display:flex;gap:.5rem;flex-wrap:wrap">
           <button type="button" id="scorecard-compile-btn" class="btn btn-sig">${ICONS.bolt}<span>${bundle ? "Recompile Verified llms.txt & MCP Bridge" : "Compile Verified llms.txt & Hosted MCP Bridge"}</span></button>
-          <a class="btn btn-sec" href="${escapeHtml(polarCheckoutUrl)}" data-upgrade-cta="scorecard_compiler">Pro Continuous Hosting — $99/mo</a>
         </div>
       </div>
       <div id="compile-feedback" aria-live="polite"></div>
-      <div id="compiled-mount">${bundleHtml}</div>
+      <div id="compiled-mount">
+        ${renderProPanel(report.domain, polarCheckoutUrl)}
+        ${bundleHtml}
+      </div>
     </section>
 
     <section class="card" aria-labelledby="rules-table-heading">
