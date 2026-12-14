@@ -64,24 +64,37 @@ function htmlResponse(html: string, status: number = 200): Response {
   });
 }
 
-function emitTelemetry(
-  ctx: ExecutionContext,
-  kind: "error" | "friction" | "funnel",
-  event: string,
-  meta: Record<string, unknown> = {},
-  fetcher: typeof fetch = fetch,
-): void {
+type TelemetryEvent = {
+  route: string;
+  context: Record<string, string | number>;
+} & (
+  | { kind: "funnel"; stage: "mcp_call" | "real_run" | "upgrade_click" | "checkout_paid" }
+  | { kind: "friction"; category: "verifier_fail" | "billing"; rule: string; message: string }
+  | { kind: "error"; errorName: string; message: string; stack: string }
+);
+
+function safeText(value: string, limit: number): string {
+  return value
+    .replace(/https?:\/\/[^\s]+/gi, "[url]")
+    .replace(/[^\s@]+@[^\s@]+/g, "[email]")
+    .replace(/\b(?:Bearer\s+\S+|AGRD-[A-Z0-9-]+)/gi, "[redacted]")
+    .slice(0, limit);
+}
+
+function emitTelemetry(ctx: ExecutionContext, event: TelemetryEvent, fetcher: typeof fetch): void {
   const payload = {
     app: "agentready",
-    kind,
-    event,
-    ts: new Date().toISOString(),
-    ...meta,
+    ...event,
+    route: safeText(event.route, 120),
+    context: JSON.stringify(event.context).slice(0, 500),
+    ...(event.kind !== "funnel" && { message: safeText(event.message, 400) }),
+    ...(event.kind === "error" && { errorName: safeText(event.errorName, 80), stack: safeText(event.stack, 900) }),
   };
   ctx.waitUntil(
     fetcher("https://ops.preps.in/v1/ingest", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      // Ops classifies an absent User-Agent as bot traffic.
+      headers: { "Content-Type": "application/json", "User-Agent": "AgentReady/1.0" },
       body: JSON.stringify(payload),
     }).catch(() => {}),
   );
@@ -578,7 +591,10 @@ async function handleGlobalMcpMessage(
         ? (msg.params.arguments as Record<string, unknown>)
         : {};
 
-    emitTelemetry(ctx, "funnel", "mcp_call", { scope: "global", tool: toolName }, telemetryFetcher);
+    emitTelemetry(ctx, {
+      kind: "funnel", stage: "mcp_call", route: "/mcp",
+      context: { scope: "global", tool: safeText(toolName, 80) },
+    }, telemetryFetcher);
 
     if (toolName === "audit_domain_agent_readiness") {
       const domainArg = typeof args.domain === "string" ? args.domain : "";
@@ -588,6 +604,10 @@ async function handleGlobalMcpMessage(
         resolveProbeFetcher(domainArg, appOrigin, env, ctx, overrideFetcher),
       );
       if (!res.ok) {
+        emitTelemetry(ctx, {
+          kind: "friction", route: "/mcp", category: "verifier_fail", rule: "audit_blocked",
+          message: res.error, context: { status: res.status, tool: toolName },
+        }, telemetryFetcher);
         captureSentryInBackground(ctx, {
           dsn: env.SENTRY_DSN,
           level: "warning",
@@ -743,7 +763,10 @@ async function handleDomainMcpMessage(
         ? (msg.params.arguments as Record<string, unknown>)
         : {};
 
-    emitTelemetry(ctx, "funnel", "mcp_call", { scope: "domain_bridge", domain, tool: toolName }, fetcher);
+    emitTelemetry(ctx, {
+      kind: "funnel", stage: "mcp_call", route: "/mcp/:domain",
+      context: { scope: "domain_bridge", tool: safeText(toolName, 80) },
+    }, fetcher);
 
     if (toolName === "get_domain_overview") {
       const includeRules = Boolean(args.includeRules);
@@ -1062,16 +1085,10 @@ export async function handleWorkerRequest(
       } catch {
         // ignore
       }
-      const evName = typeof bodyObj.event === "string" ? bodyObj.event : "ui_event";
-      emitTelemetry(
-        ctx,
-        "funnel",
-        evName,
-        {
-          source: typeof bodyObj.source === "string" ? bodyObj.source : "web",
-        },
-        fetcher,
-      );
+      if (bodyObj?.event === "upgrade_click") {
+        const source = typeof bodyObj.source === "string" ? safeText(bodyObj.source, 80) : "web";
+        emitTelemetry(ctx, { kind: "funnel", stage: "upgrade_click", route: "/", context: { source } }, fetcher);
+      }
       return jsonResponse({ ok: true }, 202);
     }
 
@@ -1095,7 +1112,10 @@ export async function handleWorkerRequest(
 
       const result = await executeAndPersistAudit(rawDomain, env, probeFetcherFor(rawDomain));
       if (!result.ok) {
-        emitTelemetry(ctx, "friction", "audit_blocked", { input: rawDomain.slice(0, 80), reason: result.error }, fetcher);
+        emitTelemetry(ctx, {
+          kind: "friction", route: path, category: "verifier_fail", rule: "audit_blocked",
+          message: result.error, context: { status: result.status },
+        }, fetcher);
         captureSentryInBackground(ctx, {
           dsn: env.SENTRY_DSN,
           level: "warning",
@@ -1119,29 +1139,10 @@ export async function handleWorkerRequest(
         });
       }
 
-      emitTelemetry(
-        ctx,
-        "funnel",
-        "domain_audited",
-        {
-          domain: result.report.domain,
-          score: result.report.totalScore,
-          grade: result.report.grade,
-        },
-        fetcher,
-      );
-      if (result.report.totalScore < 50) {
-        emitTelemetry(
-          ctx,
-          "friction",
-          "low_agent_readiness",
-          {
-            domain: result.report.domain,
-            score: result.report.totalScore,
-          },
-          fetcher,
-        );
-      }
+      emitTelemetry(ctx, {
+        kind: "funnel", stage: "real_run", route: path,
+        context: { score: result.report.totalScore, grade: result.report.grade },
+      }, fetcher);
 
       if (isBrowserForm) {
         return Response.redirect(`${appOrigin}/audit/${encodeURIComponent(result.report.domain)}`, 303);
@@ -1171,13 +1172,10 @@ export async function handleWorkerRequest(
       });
 
       if (!compiled.ok) {
-        emitTelemetry(
-          ctx,
-          compiled.code === "QUOTA_EXCEEDED" ? "funnel" : "friction",
-          compiled.code === "QUOTA_EXCEEDED" ? "compile_quota_exceeded" : "compile_failed",
-          { input: rawDomain.slice(0, 80), code: compiled.code },
-          fetcher,
-        );
+        emitTelemetry(ctx, {
+          kind: "friction", route: path, category: "verifier_fail", rule: compiled.code,
+          message: compiled.error, context: { status: compiled.status },
+        }, fetcher);
         captureSentryInBackground(ctx, {
           dsn: env.SENTRY_DSN,
           level: "warning",
@@ -1198,19 +1196,15 @@ export async function handleWorkerRequest(
         );
       }
 
-      emitTelemetry(
-        ctx,
-        "funnel",
-        "bundle_compiled",
-        {
-          domain: compiled.bundle.domain,
+      emitTelemetry(ctx, {
+        kind: "funnel", stage: "real_run", route: path,
+        context: {
           beforeScore: compiled.bundle.beforeScore,
           afterScore: compiled.bundle.afterScore,
           generator: compiled.bundle.generator,
           tier: compiled.bundle.tier,
         },
-        fetcher,
-      );
+      }, fetcher);
 
       return jsonResponse(
         {
@@ -1236,7 +1230,10 @@ export async function handleWorkerRequest(
       const rawBody = await request.text();
       const verified = await verifyPolarWebhookSignature(request, rawBody, env.POLAR_WEBHOOK_SECRET);
       if (!verified) {
-        emitTelemetry(ctx, "friction", "polar_webhook_invalid_signature", {}, fetcher);
+        emitTelemetry(ctx, {
+          kind: "friction", route: path, category: "billing", rule: "polar_webhook_invalid_signature",
+          message: "Invalid Polar webhook HMAC signature.", context: { status: 401 },
+        }, fetcher);
         captureSentryInBackground(ctx, {
           dsn: env.SENTRY_DSN,
           level: "warning",
@@ -1328,17 +1325,14 @@ export async function handleWorkerRequest(
         });
       }
 
-      emitTelemetry(
-        ctx,
-        "funnel",
-        "polar_webhook_processed",
-        {
-          eventType,
-          status,
-          domain: cleanDomain,
-        },
-        fetcher,
-      );
+      // Entitlements default to active even for unrelated webhook types.
+      const isPayment = eventType === "subscription.active" || eventType === "order.paid";
+      if (isPayment && recorded.ok && !recorded.data.duplicate) {
+        emitTelemetry(ctx, {
+          kind: "funnel", stage: "checkout_paid", route: path,
+          context: { eventType, status },
+        }, fetcher);
+      }
 
       return jsonResponse({
         ok: true,
@@ -1501,7 +1495,10 @@ export async function handleWorkerRequest(
       : path.startsWith("/mcp/")
         ? decodeURIComponent(path.slice("/mcp/".length)).split("/")[0]
         : undefined;
-    emitTelemetry(ctx, "error", "unhandled_worker_exception", { path, message }, fetcher);
+    emitTelemetry(ctx, {
+      kind: "error", route: path, errorName: err instanceof Error ? err.name : "Error",
+      message, stack: err instanceof Error ? err.stack ?? "" : "", context: { method },
+    }, fetcher);
     captureSentryInBackground(ctx, {
       dsn: env.SENTRY_DSN,
       level: "error",

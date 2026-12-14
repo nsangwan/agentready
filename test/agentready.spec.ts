@@ -1038,3 +1038,121 @@ describe("7. Sentry Envelope Error & Friction Telemetry (pistack-agentready)", (
     expect(parsedEvent.tags.domain).toBe("http://127.0.0.1:9000");
   });
 });
+
+describe("ops ingest payloads", () => {
+  const blocked = { domain: "http://127.0.0.1:9000" };
+  const polarSecret = "test-webhook-secret";
+
+  async function post(route: string, body: unknown, headers: Record<string, string> = {}) {
+    const events: unknown[] = [];
+    const probe = buildMockFetcher({});
+    const externalFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === "https://ops.preps.in/v1/ingest") {
+        events.push({
+          method: init?.method,
+          userAgent: new Headers(init?.headers).get("User-Agent"),
+          body: JSON.parse(String(init?.body)),
+        });
+        return new Response(null, { status: 202 });
+      }
+      return probe(input, init);
+    }) as typeof fetch;
+    const response = await invokeWorker(
+      new Request(`https://agentready.preps.in${route}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      }),
+      { externalFetcher, polarSecret },
+    );
+    return { response, events };
+  }
+
+  function ingest(fields: Record<string, unknown>) {
+    return { method: "POST", userAgent: "AgentReady/1.0", body: { app: "agentready", ...fields } };
+  }
+
+  it.each([
+    ["/api/v1/audit", "audit_blocked"],
+    ["/api/v1/compile", "INVALID_DOMAIN"],
+  ])("reports blocked input on %s without the raw URL", async (route, rule) => {
+    const { response, events } = await post(route, blocked);
+    expect(response.status).toBe(400);
+    const { error } = await response.json<{ error: string }>();
+    expect(error).toBeTruthy();
+    expect(events).toStrictEqual([
+      ingest({ kind: "friction", route, category: "verifier_fail", rule, message: error, context: '{"status":400}' }),
+    ]);
+  });
+
+  it("counts a low-scoring third-party audit as a real run only", async () => {
+    const route = "/api/v1/audit";
+    const { response, events } = await post(route, { domain: "low-score.example.org" });
+    expect(response.status).toBe(200);
+    const { report } = await response.json<{ report: { totalScore: number; grade: string } }>();
+    expect(report.totalScore).toBeLessThan(50);
+    expect(events).toStrictEqual([
+      ingest({ kind: "funnel", stage: "real_run", route,
+        context: JSON.stringify({ score: report.totalScore, grade: report.grade }) }),
+    ]);
+  });
+
+  it("counts an MCP tool call and reports its blocked audit separately", async () => {
+    const tool = "audit_domain_agent_readiness";
+    const { response, events } = await post("/mcp", {
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: blocked },
+    });
+    expect(response.status).toBe(200);
+    const validation = normalizeAndValidateDomain(blocked.domain);
+    if (validation.ok) throw new Error("Expected blocked domain");
+    expect(events).toStrictEqual([
+      ingest({ kind: "funnel", stage: "mcp_call", route: "/mcp", context: JSON.stringify({ scope: "global", tool }) }),
+      ingest({ kind: "friction", category: "verifier_fail", rule: "audit_blocked", route: "/mcp",
+        message: validation.error, context: JSON.stringify({ status: 400, tool }) }),
+    ]);
+  });
+
+  it("attributes upgrade clicks to the workbench", async () => {
+    const { response, events } = await post("/api/v1/telemetry", { event: "upgrade_click", source: "header" });
+    expect(response.status).toBe(202);
+    expect(events).toStrictEqual([
+      ingest({ kind: "funnel", stage: "upgrade_click", route: "/", context: '{"source":"header"}' }),
+    ]);
+  });
+
+  it("reports invalid Polar signatures", async () => {
+    const route = "/api/webhooks/polar";
+    const { response, events } = await post(route, {}, { "x-polar-signature": "sha256=deadbeef" });
+    expect(response.status).toBe(401);
+    expect(events).toStrictEqual([
+      ingest({ kind: "friction", route, category: "billing", rule: "polar_webhook_invalid_signature",
+        message: "Invalid Polar webhook HMAC signature.", context: '{"status":401}' }),
+    ]);
+  });
+
+  it("counts a signed activation as checkout_paid without customer details", async () => {
+    const route = "/api/webhooks/polar";
+    const body = { type: "subscription.active", data: { id: "sub_ops", customer: { email: "customer@example.org" } } };
+    const signature = await signHmacHex(polarSecret, JSON.stringify(body));
+    const { response, events } = await post(route, body, { "x-polar-signature": `sha256=${signature}` });
+    expect(response.status).toBe(200);
+    expect(events).toStrictEqual([
+      ingest({ kind: "funnel", stage: "checkout_paid", route, context: '{"eventType":"subscription.active","status":"active"}' }),
+    ]);
+
+    const retry = await post(route, body, { "x-polar-signature": `sha256=${signature}` });
+    expect(retry.response.status).toBe(200);
+    expect(retry.events).toStrictEqual([]);
+  });
+
+  it.each(["subscription.revoked", "customer.updated"])("does not count %s as a payment", async (type) => {
+    const body = { type, data: { id: "sub_other" } };
+    const signature = await signHmacHex(polarSecret, JSON.stringify(body));
+    const { response, events } = await post("/api/webhooks/polar", body, {
+      "x-polar-signature": `sha256=${signature}`,
+    });
+    expect(response.status).toBe(200);
+    expect(events).toStrictEqual([]);
+  });
+});
