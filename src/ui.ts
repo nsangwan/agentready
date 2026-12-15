@@ -126,13 +126,13 @@ export function renderLayout(opts: LayoutOptions): string {
       {
         "@type": "Organization",
         name: "AgentReady by PiStack",
-        url: "https://agentready.preps.in",
-        logo: "https://agentready.preps.in/logo.png",
+        url: "https://agentready.pistacks.com",
+        logo: "https://agentready.pistacks.com/logo.png",
         contactPoint: {
           "@type": "ContactPoint",
           contactType: "technical support",
-          email: "ops@preps.in",
-          url: "https://agentready.preps.in/docs",
+          email: "hello@pistacks.com",
+          url: "https://agentready.pistacks.com/docs",
         },
       },
       {
@@ -140,7 +140,7 @@ export function renderLayout(opts: LayoutOptions): string {
         name: "AgentReady",
         applicationCategory: "DeveloperApplication",
         operatingSystem: "Web, Model Context Protocol (Streamable HTTP)",
-        url: "https://agentready.preps.in",
+        url: "https://agentready.pistacks.com",
         description: opts.description,
         offers: {
           "@type": "Offer",
@@ -168,10 +168,10 @@ export function renderLayout(opts: LayoutOptions): string {
   <meta property="og:title" content="${escapeHtml(opts.title)}">
   <meta property="og:description" content="${escapeHtml(opts.description)}">
   <meta property="og:url" content="${escapeHtml(opts.canonicalUrl)}">
-  <meta property="og:image" content="https://agentready.preps.in/logo.png">
+  <meta property="og:image" content="https://agentready.pistacks.com/logo.png">
   <style>${COMPACT_CSS}</style>
   <script type="application/ld+json">${JSON.stringify(jsonLdObj)}</script>
-  <script defer src="https://ops.preps.in/beacon.js" data-app="agentready"></script>
+  <script defer src="https://ops.pistacks.com/beacon.js" data-app="agentready"></script>
 </head>
 <body>
   <header class="hdr">
@@ -204,6 +204,7 @@ export function renderLayout(opts: LayoutOptions): string {
         <a href="/pricing">Pricing</a>
         <a href="/privacy">Privacy</a>
         <a href="/terms">Terms</a>
+        <a href="https://pistacks.com">PiStacks</a>
       </div>
     </div>
   </footer>
@@ -353,7 +354,7 @@ function renderProPanel(domain: string, checkout: string): string {
   return `<aside class="pro-panel">
     <h3>AgentReady Pro for <span data-domain>${escapeHtml(domain)}</span> · $99/mo</h3>
     <p>Connect Claude, Cursor and ChatGPT to your hosted Streamable HTTP MCP bridge<br>
-      <code data-bridge>https://agentready.preps.in/mcp/${escapeHtml(domain)}</code></p>
+      <code data-bridge>https://agentready.pistacks.com/mcp/${escapeHtml(domain)}</code></p>
     <ul>
       <li>Weekly drift alerts across all 25 rules catch robots.txt changes and client-side rendering regressions before AI citations drop.</li>
       <li>Unlimited self-verified <code>/llms.txt</code> and <code>/.well-known/mcp.json</code> compilations across your company domains.</li>
@@ -1026,12 +1027,12 @@ export function renderLegalPage(opts: {
   const bodyHtml = isPrivacy
     ? `<article class="card">
         <h1>Privacy Policy</h1>
-        <p>Effective date: December 1, 2026. AgentReady (operated by PiStack, contact <code>ops@preps.in</code>) processes only publicly reachable web documents when verifying public domain Agent-Readiness scores.</p>
+        <p>Effective date: December 1, 2026. AgentReady (operated by PiStack, contact <code>hello@pistacks.com</code>) processes only publicly reachable web documents when verifying public domain Agent-Readiness scores.</p>
         <h2>Data We Process</h2>
         <ul>
           <li><strong>Public Domain Metadata:</strong> Public HTTP responses from <code>/</code>, <code>/robots.txt</code>, <code>/sitemap.xml</code>, <code>/llms.txt</code>, <code>/.well-known/mcp.json</code>, and <code>/openapi.json</code> capped at 250 KB per document.</li>
           <li><strong>Billing &amp; Entitlements:</strong> Polar.sh acts as Merchant of Record for AgentReady Pro ($99/mo) subscriptions. We store customer email, subscription status, and cryptographic SHA-256 hashes of <code>AGRD</code> license keys to enforce Pro quotas.</li>
-          <li><strong>Operational Telemetry:</strong> First-party operational metrics sent to <code>ops.preps.in</code> measure verifier latency, rule failure rates, and compiler reliability without third-party ad trackers.</li>
+          <li><strong>Operational Telemetry:</strong> First-party operational metrics sent to <code>ops.pistacks.com</code> measure verifier latency, rule failure rates, and compiler reliability without third-party ad trackers.</li>
         </ul>
       </article>`
     : `<article class="card">

@@ -293,7 +293,7 @@ export async function fetchResourceSafe(
         signal: controller.signal,
         headers: {
           Accept: acceptHeader,
-          "User-Agent": "AgentReadyVerifier/1.0 (+https://agentready.preps.in)",
+          "User-Agent": "AgentReadyVerifier/1.0 (+https://agentready.pistacks.com)",
         },
       });
 

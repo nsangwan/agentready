@@ -5,6 +5,7 @@ import {
   waitOnExecutionContext,
 } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import registry from "../server.json";
 import { compileAndVerifyBundle } from "../src/compiler";
 import { handleWorkerRequest } from "../src/index";
 import { buildSentryEnvelope, parseSentryDsn } from "../src/sentry";
@@ -17,6 +18,24 @@ import {
   isPrivateOrReservedIpv4,
   normalizeAndValidateDomain,
 } from "../src/verifier";
+
+describe("Domain migration", () => {
+  it("publishes the canonical MCP Registry entry", () => {
+    expect(registry.version).toBe("1.0.1");
+    expect(registry.description.length).toBeLessThanOrEqual(100);
+    expect(registry.websiteUrl).toBe("https://agentready.pistacks.com");
+    expect(registry.remotes[0].url).toBe("https://agentready.pistacks.com/mcp");
+  });
+
+  it.each(["GET", "HEAD"])("redirects legacy %s requests including assets", async (method) => {
+    for (const path of ["/audit/example.com?ref=a%2Fb&ref=c", "/logo.png", "/mcp"]) {
+      const response = await SELF.fetch(`https://agentready.preps.in${path}`, { method, redirect: "manual" });
+      expect(response.status).toBe(301);
+      expect(response.headers.get("Location")).toBe(`https://agentready.pistacks.com${path}`);
+      if (method === "HEAD") expect(await response.text()).toBe("");
+    }
+  });
+});
 
 function buildMockFetcher(routes: Record<string, { status?: number; contentType?: string; cors?: string; location?: string; body?: string }>): typeof fetch {
   return (async (input: RequestInfo | URL) => {
@@ -251,11 +270,11 @@ describe("2. 25-Rule Deterministic Agent-Readiness Verifier (AR-01..AR-25)", () 
   it("scores AgentReady's own self-served routes at 100/100 (Grade A) across all 25 rules", async () => {
     const resources: ResourceMap = {};
     for (const path of AUDIT_PATHS) {
-      const resp = await SELF.fetch(`https://agentready.preps.in${path}`);
+      const resp = await SELF.fetch(`https://agentready.pistacks.com${path}`);
       const body = await resp.text();
       resources[path] = {
         path,
-        url: `https://agentready.preps.in${path}`,
+        url: `https://agentready.pistacks.com${path}`,
         ok: resp.ok,
         status: resp.status,
         contentType: (resp.headers.get("content-type") || "").toLowerCase(),
@@ -267,7 +286,7 @@ describe("2. 25-Rule Deterministic Agent-Readiness Verifier (AR-01..AR-25)", () 
       };
     }
 
-    const report = evaluateDomainResources("agentready.preps.in", "https://agentready.preps.in", resources);
+    const report = evaluateDomainResources("agentready.pistacks.com", "https://agentready.pistacks.com", resources);
     expect(report.rules).toHaveLength(25);
     expect(report.rules.map((r) => r.id)).toEqual(
       Array.from({ length: 25 }, (_, i) => `AR-${String(i + 1).padStart(2, "0")}`),
@@ -418,7 +437,7 @@ describe("3. AI llms.txt + Hosted MCP Compiler, Self-Verifier & Quotas", () => {
 
   it("compiles a 53/100 baseline B2B domain and dry-runs all 25 rules to a self-verified 96/100 (A)", async () => {
     const res = await invokeWorker(
-      new Request("https://agentready.preps.in/api/v1/compile", {
+      new Request("https://agentready.pistacks.com/api/v1/compile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ domain: "acmecloud.io" }),
@@ -446,7 +465,7 @@ describe("3. AI llms.txt + Hosted MCP Compiler, Self-Verifier & Quotas", () => {
     expect(payload.bundle.afterScore).toBe(96);
     expect(payload.bundle.afterGrade).toBe("A");
     expect(payload.bundle.scoreDelta).toBe(43);
-    expect(payload.bundle.hostedMcpEndpoint).toBe("https://agentready.preps.in/mcp/acmecloud.io");
+    expect(payload.bundle.hostedMcpEndpoint).toBe("https://agentready.pistacks.com/mcp/acmecloud.io");
     expect(payload.bundle.llmsTxt.startsWith("# ")).toBe(true);
 
     const llmsAfter = payload.bundle.afterPillars.find((p) => p.id === "llms_txt");
@@ -472,13 +491,13 @@ describe("3. AI llms.txt + Hosted MCP Compiler, Self-Verifier & Quotas", () => {
       "",
       "## MCP & Agent Discovery",
       "",
-      "- [Hosted MCP Bridge](https://agentready.preps.in/mcp/ai-good.example.com): Streamable HTTP MCP server.",
+      "- [Hosted MCP Bridge](https://agentready.pistacks.com/mcp/ai-good.example.com): Streamable HTTP MCP server.",
     ].join("\n");
 
     const bundle = await compileAndVerifyBundle({
       report: audited.report,
       resources: audited.resources,
-      appOrigin: "https://agentready.preps.in",
+      appOrigin: "https://agentready.pistacks.com",
       tier: "pro",
       ai: {
         run: async () => ({
@@ -501,7 +520,7 @@ describe("3. AI llms.txt + Hosted MCP Compiler, Self-Verifier & Quotas", () => {
     const bundle = await compileAndVerifyBundle({
       report: audited.report,
       resources: audited.resources,
-      appOrigin: "https://agentready.preps.in",
+      appOrigin: "https://agentready.pistacks.com",
       tier: "free",
       ai: {
         run: async () => ({
@@ -519,7 +538,7 @@ describe("3. AI llms.txt + Hosted MCP Compiler, Self-Verifier & Quotas", () => {
     const domain = "quota-check.example.com";
     for (let i = 1; i <= 3; i++) {
       const okRes = await invokeWorker(
-        new Request("https://agentready.preps.in/api/v1/compile", {
+        new Request("https://agentready.pistacks.com/api/v1/compile", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ domain }),
@@ -530,7 +549,7 @@ describe("3. AI llms.txt + Hosted MCP Compiler, Self-Verifier & Quotas", () => {
     }
 
     const cappedRes = await invokeWorker(
-      new Request("https://agentready.preps.in/api/v1/compile", {
+      new Request("https://agentready.pistacks.com/api/v1/compile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ domain }),
@@ -545,16 +564,18 @@ describe("3. AI llms.txt + Hosted MCP Compiler, Self-Verifier & Quotas", () => {
     expect(body.upgradeUrl).toContain("buy.polar.sh/polar_cl_1fmaBRsouwWWV63Cnj7PH6WjH7gncyPkGtsPM1SE7ps");
   });
 
-  it("rejects SSRF inputs on POST /api/v1/audit and POST /api/v1/compile with HTTP 400", async () => {
-    const r1 = await SELF.fetch("https://agentready.preps.in/api/v1/audit", {
+  it.each(["agentready.pistacks.com", "agentready.preps.in"])("%s rejects SSRF inputs on POST /api/v1/audit and POST /api/v1/compile with HTTP 400", async (host) => {
+    const r1 = await SELF.fetch(`https://${host}/api/v1/audit`, {
       method: "POST",
+      redirect: "manual",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ domain: "http://169.254.169.254/latest/meta-data" }),
     });
     expect(r1.status).toBe(400);
 
-    const r2 = await SELF.fetch("https://agentready.preps.in/api/v1/compile", {
+    const r2 = await SELF.fetch(`https://${host}/api/v1/compile`, {
       method: "POST",
+      redirect: "manual",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ domain: "http://127.0.0.1:8787" }),
     });
@@ -569,11 +590,13 @@ describe("4. Public Scorecards, Dynamic SVG Badges & Leaderboard UI", () => {
     "/sitemap.xml": { status: 200, contentType: "application/xml", body: STANDARD_SITEMAP_XML },
   });
 
-  it("renders GET / workbench with ops.preps.in telemetry beacon, Polar Pro CTA, and sample chips", async () => {
-    const res = await SELF.fetch("https://agentready.preps.in/");
+  it("renders GET / workbench with ops.pistacks.com telemetry beacon, Polar Pro CTA, and sample chips", async () => {
+    const res = await SELF.fetch("https://agentready.pistacks.com/");
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain('src="https://ops.preps.in/beacon.js" data-app="agentready"');
+    expect(html).toContain('href="https://pistacks.com"');
+    expect(html).toContain("hello@pistacks.com");
+    expect(html).toContain('src="https://ops.pistacks.com/beacon.js" data-app="agentready"');
     expect(html).toContain("https://buy.polar.sh/polar_cl_1fmaBRsouwWWV63Cnj7PH6WjH7gncyPkGtsPM1SE7ps");
     for (const domain of ["stripe.com", "linear.app", "cloudflare.com", "vercel.com", "supabase.com", "polar.sh"]) {
       expect(html).toContain(`data-sample-domain="${domain}"`);
@@ -585,7 +608,7 @@ describe("4. Public Scorecards, Dynamic SVG Badges & Leaderboard UI", () => {
 
   it("renders GET /audit/:domain with all 25 rules, embeddable badge snippet, and compiler controls", async () => {
     await invokeWorker(
-      new Request("https://agentready.preps.in/api/v1/audit", {
+      new Request("https://agentready.pistacks.com/api/v1/audit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ domain: "scorecard-demo.io" }),
@@ -593,10 +616,10 @@ describe("4. Public Scorecards, Dynamic SVG Badges & Leaderboard UI", () => {
       { externalFetcher: sampleFetcher },
     );
 
-    const res = await SELF.fetch("https://agentready.preps.in/audit/scorecard-demo.io");
+    const res = await SELF.fetch("https://agentready.pistacks.com/audit/scorecard-demo.io");
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain("https://agentready.preps.in/mcp/scorecard-demo.io");
+    expect(html).toContain("https://agentready.pistacks.com/mcp/scorecard-demo.io");
     expect(html).toContain('data-upgrade-cta="post-audit-scorecard"');
     expect(html).toContain("Weekly drift alerts");
     expect(html).toContain("AR-01");
@@ -607,7 +630,7 @@ describe("4. Public Scorecards, Dynamic SVG Badges & Leaderboard UI", () => {
 
   it("serves GET /badge/:domain.svg with verified score and blocks invalid SSRF badge domains", async () => {
     const okRes = await invokeWorker(
-      new Request("https://agentready.preps.in/badge/scorecard-demo.io.svg"),
+      new Request("https://agentready.pistacks.com/badge/scorecard-demo.io.svg"),
       { externalFetcher: sampleFetcher },
     );
     expect(okRes.status).toBe(200);
@@ -617,18 +640,18 @@ describe("4. Public Scorecards, Dynamic SVG Badges & Leaderboard UI", () => {
     expect(svg).toContain("Agent Readiness");
     expect(svg).toContain("53/100 (D)");
 
-    const badRes = await SELF.fetch("https://agentready.preps.in/badge/localhost.svg");
+    const badRes = await SELF.fetch("https://agentready.pistacks.com/badge/localhost.svg");
     expect(badRes.status).toBe(400);
   });
 
   it("populates GET /leaderboard and GET /api/v1/leaderboard sorted by verified score", async () => {
-    const apiRes = await SELF.fetch("https://agentready.preps.in/api/v1/leaderboard");
+    const apiRes = await SELF.fetch("https://agentready.pistacks.com/api/v1/leaderboard");
     expect(apiRes.status).toBe(200);
     const json = (await apiRes.json()) as { ok: boolean; entries: Array<{ domain: string; totalScore: number }> };
     expect(json.ok).toBe(true);
     expect(json.entries.some((e) => e.domain === "scorecard-demo.io")).toBe(true);
 
-    const pageRes = await SELF.fetch("https://agentready.preps.in/leaderboard");
+    const pageRes = await SELF.fetch("https://agentready.pistacks.com/leaderboard");
     expect(pageRes.status).toBe(200);
     const html = await pageRes.text();
     expect(html).toContain("Public B2B Agent-Readiness Benchmark");
@@ -637,17 +660,19 @@ describe("4. Public Scorecards, Dynamic SVG Badges & Leaderboard UI", () => {
 
   it("renders GET /pricing, /docs, /privacy, /terms, and serves static /logo.png + /favicon.png", async () => {
     for (const route of ["/pricing", "/docs", "/privacy", "/terms"]) {
-      const res = await SELF.fetch(`https://agentready.preps.in${route}`);
+      const res = await SELF.fetch(`https://agentready.pistacks.com${route}`);
       expect(res.status, `Route ${route}`).toBe(200);
       const html = await res.text();
-      expect(html).toContain('src="https://ops.preps.in/beacon.js" data-app="agentready"');
+      expect(html).toContain('href="https://pistacks.com"');
+    expect(html).toContain("hello@pistacks.com");
+    expect(html).toContain('src="https://ops.pistacks.com/beacon.js" data-app="agentready"');
     }
 
-    const logo = await SELF.fetch("https://agentready.preps.in/logo.png");
+    const logo = await SELF.fetch("https://agentready.pistacks.com/logo.png");
     expect(logo.status).toBe(200);
     expect(logo.headers.get("content-type")).toContain("image/png");
 
-    const fav = await SELF.fetch("https://agentready.preps.in/favicon.png");
+    const fav = await SELF.fetch("https://agentready.pistacks.com/favicon.png");
     expect(fav.status).toBe(200);
     expect(fav.headers.get("content-type")).toContain("image/png");
   });
@@ -661,9 +686,10 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     "/openapi.json": { status: 200, contentType: "application/json", cors: "*", body: STANDARD_OPENAPI_JSON },
   });
 
-  it("handles initialize, notifications/initialized (202), and tools/list on global POST /mcp", async () => {
-    const initRes = await SELF.fetch("https://agentready.preps.in/mcp", {
+  it.each(["agentready.pistacks.com", "agentready.preps.in"])("%s handles initialize, notifications/initialized (202), and tools/list on global POST /mcp", async (host) => {
+    const initRes = await SELF.fetch(`https://${host}/mcp`, {
       method: "POST",
+      redirect: "manual",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -673,19 +699,22 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
       }),
     });
     expect(initRes.status).toBe(200);
-    const initJson = (await initRes.json()) as { result: { protocolVersion: string; serverInfo: { name: string } } };
+    const initJson = (await initRes.json()) as { result: { protocolVersion: string; serverInfo: { name: string; version: string } } };
     expect(initJson.result.protocolVersion).toBe("2025-06-18");
+    expect(initJson.result.serverInfo.version).toBe(registry.version);
     expect(initJson.result.serverInfo.name).toBe("io.github.nsangwan/agentready");
 
-    const notifRes = await SELF.fetch("https://agentready.preps.in/mcp", {
+    const notifRes = await SELF.fetch(`https://${host}/mcp`, {
       method: "POST",
+      redirect: "manual",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
     });
     expect(notifRes.status).toBe(202);
 
-    const listRes = await SELF.fetch("https://agentready.preps.in/mcp", {
+    const listRes = await SELF.fetch(`https://${host}/mcp`, {
       method: "POST",
+      redirect: "manual",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
     });
@@ -698,7 +727,7 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
 
   it("executes audit_domain_agent_readiness and compile_verified_llms_txt via global POST /mcp", async () => {
     const auditRpc = await invokeWorker(
-      new Request("https://agentready.preps.in/mcp", {
+      new Request("https://agentready.pistacks.com/mcp", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -717,7 +746,7 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     expect(auditBody.result.structuredContent.totalScore).toBeGreaterThan(50);
 
     const compileRpc = await invokeWorker(
-      new Request("https://agentready.preps.in/mcp", {
+      new Request("https://agentready.pistacks.com/mcp", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -736,25 +765,25 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
       expect(response.result.structuredContent).toMatchObject({
         proUpgrade: {
           plan: "AgentReady Pro ($99/mo)",
-          hostedMcpBridgeUrl: "https://agentready.preps.in/mcp/mcp-target.io",
+          hostedMcpBridgeUrl: "https://agentready.pistacks.com/mcp/mcp-target.io",
           deliverables: [expect.stringContaining("Streamable HTTP"), expect.stringContaining("25 rules"), expect.stringContaining("Unlimited")],
           checkoutUrl: env.POLAR_CHECKOUT_URL,
         },
       });
     }
-    const page = await SELF.fetch("https://agentready.preps.in/audit/mcp-target.io");
+    const page = await SELF.fetch("https://agentready.pistacks.com/audit/mcp-target.io");
     const html = await page.text();
     expect(html).toContain('id="compiled-llms-code"');
     expect(html).toContain(`href="${env.POLAR_CHECKOUT_URL}" data-upgrade-cta="post-audit-scorecard"`);
     expect(compileBody.result.structuredContent.afterScore).toBe(96);
     expect(compileBody.result.structuredContent.hostedMcpEndpoint).toBe(
-      "https://agentready.preps.in/mcp/mcp-target.io",
+      "https://agentready.pistacks.com/mcp/mcp-target.io",
     );
   });
 
   it("handles initialize and tools/list on per-domain hosted bridge POST /mcp/:domain", async () => {
     const initRes = await invokeWorker(
-      new Request("https://agentready.preps.in/mcp/mcp-target.io", {
+      new Request("https://agentready.pistacks.com/mcp/mcp-target.io", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
@@ -766,7 +795,7 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     expect(initBody.result.serverInfo.name).toBe("io.agentready.bridge/mcp-target.io");
 
     const listRes = await invokeWorker(
-      new Request("https://agentready.preps.in/mcp/mcp-target.io", {
+      new Request("https://agentready.pistacks.com/mcp/mcp-target.io", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
@@ -781,7 +810,7 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
 
   it("executes get_domain_overview and search_domain_knowledge on per-domain POST /mcp/:domain", async () => {
     const overviewRes = await invokeWorker(
-      new Request("https://agentready.preps.in/mcp/mcp-target.io", {
+      new Request("https://agentready.pistacks.com/mcp/mcp-target.io", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -801,7 +830,7 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     expect(overviewJson.result.structuredContent.rules).toHaveLength(25);
 
     const searchRes = await invokeWorker(
-      new Request("https://agentready.preps.in/mcp/mcp-target.io", {
+      new Request("https://agentready.pistacks.com/mcp/mcp-target.io", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -821,11 +850,11 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
   });
 
   it("returns 405 Method Not Allowed on GET /mcp and 204 on OPTIONS /mcp", async () => {
-    const getRes = await SELF.fetch("https://agentready.preps.in/mcp");
+    const getRes = await SELF.fetch("https://agentready.pistacks.com/mcp");
     expect(getRes.status).toBe(405);
     expect(getRes.headers.get("allow")).toContain("POST");
 
-    const optRes = await SELF.fetch("https://agentready.preps.in/mcp", { method: "OPTIONS" });
+    const optRes = await SELF.fetch("https://agentready.pistacks.com/mcp", { method: "OPTIONS" });
     expect(optRes.status).toBe(204);
     expect(optRes.headers.get("access-control-allow-origin")).toBe("*");
   });
@@ -840,7 +869,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
 
   it("rejects unsigned or tampered Polar webhook requests with HTTP 401", async () => {
     const res = await invokeWorker(
-      new Request("https://agentready.preps.in/api/webhooks/polar", {
+      new Request("https://agentready.pistacks.com/api/webhooks/polar", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -871,7 +900,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     const sigB64 = await signHmacBase64(secret, `${whId}.${whTs}.${webhookBody}`);
 
     const whRes = await invokeWorker(
-      new Request("https://agentready.preps.in/api/webhooks/polar", {
+      new Request("https://agentready.pistacks.com/api/webhooks/polar", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -892,7 +921,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     // Pro domain can compile 4+ times (exceeding the 3-compile free cap)
     for (let i = 1; i <= 4; i++) {
       const compRes = await invokeWorker(
-        new Request("https://agentready.preps.in/api/v1/compile", {
+        new Request("https://agentready.pistacks.com/api/v1/compile", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -920,7 +949,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     });
     const hexSig = await signHmacHex(secret, revokeBody);
     const revRes = await invokeWorker(
-      new Request("https://agentready.preps.in/api/webhooks/polar", {
+      new Request("https://agentready.pistacks.com/api/webhooks/polar", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -936,7 +965,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
 
     // Next compile now hits free cap (4 >= 3) -> 402
     const afterRevoke = await invokeWorker(
-      new Request("https://agentready.preps.in/api/v1/compile", {
+      new Request("https://agentready.pistacks.com/api/v1/compile", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -956,7 +985,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     ["/missing-route", 404],
     ["/mcp", 405],
   ] as const)("returns GET headers and no body for HEAD %s", async (path, status) => {
-    const url = `https://agentready.preps.in${path}`;
+    const url = `https://agentready.pistacks.com${path}`;
     const get = await invokeWorker(new Request(url));
     const head = await invokeWorker(new Request(url, { method: "HEAD" }));
 
@@ -969,44 +998,45 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
 
   it("advertises HEAD in CORS preflight responses", async () => {
     const response = await invokeWorker(
-      new Request("https://agentready.preps.in/llms.txt", { method: "OPTIONS" }),
+      new Request("https://agentready.pistacks.com/llms.txt", { method: "OPTIONS" }),
     );
     expect(response.headers.get("access-control-allow-methods")?.split(/,\s*/)).toContain("HEAD");
   });
 
   it("serves /llms.txt, /.well-known/mcp.json, /robots.txt, and /openapi.json with CORS and valid schemas", async () => {
-    const llms = await SELF.fetch("https://agentready.preps.in/llms.txt");
+    const llms = await SELF.fetch("https://agentready.pistacks.com/llms.txt");
     expect(llms.status).toBe(200);
     expect(llms.headers.get("content-type")).toContain("text/markdown");
     expect(llms.headers.get("access-control-allow-origin")).toBe("*");
     expect((await llms.text()).startsWith("# AgentReady")).toBe(true);
 
-    const mcp = await SELF.fetch("https://agentready.preps.in/.well-known/mcp.json");
+    const mcp = await SELF.fetch("https://agentready.pistacks.com/.well-known/mcp.json");
     expect(mcp.status).toBe(200);
     expect(mcp.headers.get("access-control-allow-origin")).toBe("*");
     const mcpJson = (await mcp.json()) as { name: string; remotes: Array<{ type: string; url: string }> };
+    expect(mcpJson).toMatchObject({ contact: { email: "hello@pistacks.com" } });
     expect(mcpJson.name).toBe("io.github.nsangwan/agentready");
     expect(mcpJson.remotes[0]).toEqual({
       type: "streamable-http",
-      url: "https://agentready.preps.in/mcp",
+      url: "https://agentready.pistacks.com/mcp",
     });
 
-    const robots = await SELF.fetch("https://agentready.preps.in/robots.txt");
+    const robots = await SELF.fetch("https://agentready.pistacks.com/robots.txt");
     expect(robots.status).toBe(200);
-    expect(await robots.text()).toContain("Sitemap: https://agentready.preps.in/sitemap.xml");
+    expect(await robots.text()).toContain("Sitemap: https://agentready.pistacks.com/sitemap.xml");
   });
 
   it("serves dynamic /sitemap.xml including audited domains and serves IndexNow /<32-hex-key>.txt", async () => {
-    const sm = await SELF.fetch("https://agentready.preps.in/sitemap.xml");
+    const sm = await SELF.fetch("https://agentready.pistacks.com/sitemap.xml");
     expect(sm.status).toBe(200);
     expect(sm.headers.get("content-type")).toContain("application/xml");
     const xml = await sm.text();
-    expect(xml).toContain("https://agentready.preps.in/leaderboard");
-    expect(xml).toContain("https://agentready.preps.in/audit/");
+    expect(xml).toContain("https://agentready.pistacks.com/leaderboard");
+    expect(xml).toContain("https://agentready.pistacks.com/audit/");
 
     const key = env.INDEXNOW_KEY;
     expect(key).toMatch(/^[0-9a-f]{32}$/);
-    const idxNow = await SELF.fetch(`https://agentready.preps.in/${key}.txt`);
+    const idxNow = await SELF.fetch(`https://agentready.pistacks.com/${key}.txt`);
     expect(idxNow.status).toBe(200);
     expect(await idxNow.text()).toBe(key);
   });
@@ -1054,7 +1084,7 @@ describe("7. Sentry Envelope Error & Friction Telemetry (pistack-agentready)", (
     expect(event.exception.values[0].type).toBe("TypeError");
   });
 
-  it("dispatches non-blocking Sentry envelopes + ops.preps.in events inside ctx.waitUntil on audit/compile failures", async () => {
+  it("dispatches non-blocking Sentry envelopes + ops.pistacks.com events inside ctx.waitUntil on audit/compile failures", async () => {
     const capturedCalls: Array<{ url: string; body: string }> = [];
     const spyFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -1063,7 +1093,7 @@ describe("7. Sentry Envelope Error & Friction Telemetry (pistack-agentready)", (
     }) as typeof fetch;
 
     const badAudit = await invokeWorker(
-      new Request("https://agentready.preps.in/api/v1/audit", {
+      new Request("https://agentready.pistacks.com/api/v1/audit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ domain: "http://127.0.0.1:9000" }),
@@ -1073,7 +1103,7 @@ describe("7. Sentry Envelope Error & Friction Telemetry (pistack-agentready)", (
     expect(badAudit.status).toBe(400);
 
     const sentryCall = capturedCalls.find((c) => c.url.includes("ingest.de.sentry.io/api/4512593906892880/envelope/"));
-    const opsCall = capturedCalls.find((c) => c.url.includes("ops.preps.in/v1/ingest"));
+    const opsCall = capturedCalls.find((c) => c.url.includes("ops.pistacks.com/v1/ingest"));
     expect(sentryCall).toBeDefined();
     expect(opsCall).toBeDefined();
 
@@ -1095,7 +1125,7 @@ describe("ops ingest payloads", () => {
     const probe = buildMockFetcher({});
     const externalFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input);
-      if (url === "https://ops.preps.in/v1/ingest") {
+      if (url === "https://ops.pistacks.com/v1/ingest") {
         events.push({
           method: init?.method,
           userAgent: new Headers(init?.headers).get("User-Agent"),
@@ -1106,7 +1136,7 @@ describe("ops ingest payloads", () => {
       return probe(input, init);
     }) as typeof fetch;
     const response = await invokeWorker(
-      new Request(`https://agentready.preps.in${route}`, {
+      new Request(`https://agentready.pistacks.com${route}`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...headers },
         body: JSON.stringify(body),
@@ -1134,7 +1164,7 @@ describe("ops ingest payloads", () => {
   });
 
   it("intercepts default Worker fetches to ops inside Miniflare", async () => {
-    const response = await fetch("https://ops.preps.in/v1/ingest", { method: "OPTIONS" });
+    const response = await fetch("https://ops.pistacks.com/v1/ingest", { method: "OPTIONS" });
     expect(response.headers.get("X-Test-Outbound")).toBe("intercepted");
     expect(response.status).toBe(202);
   });
@@ -1216,7 +1246,7 @@ describe("ops ingest payloads", () => {
 });
 
 describe("diagnostic discovery", () => {
-  const origin = "https://agentready.preps.in";
+  const origin = "https://agentready.pistacks.com";
 
   it("returns the plain text IndexNow verification key", async () => {
     const key = "a6e774ead72026f192b4c8d1e3a5f092";
@@ -1245,7 +1275,7 @@ describe("diagnostic discovery", () => {
 });
 
 describe("Head-to-head comparisons and agency audits", () => {
-  const origin = "https://agentready.preps.in";
+  const origin = "https://agentready.pistacks.com";
   const pairs = [
     "/compare/cloudflare.com/stripe.com",
     "/compare/monday.com/linear.app",

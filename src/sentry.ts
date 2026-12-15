@@ -60,7 +60,7 @@ export function buildSentryEnvelope(
     platform: "javascript",
     level: params.level,
     environment: "production",
-    server_name: "agentready.preps.in",
+    server_name: "agentready.pistacks.com",
     logger: "pistack-agentready",
     tags,
     extra: params.extra ?? {},

@@ -1,8 +1,8 @@
 # AgentReady
 
-[![Agent Readiness](https://agentready.preps.in/badge/agentready.preps.in.svg)](https://agentready.preps.in/audit/agentready.preps.in)
+[![Agent Readiness](https://agentready.pistacks.com/badge/agentready.pistacks.com.svg)](https://agentready.pistacks.com/audit/agentready.pistacks.com)
 
-**AgentReady** (`https://agentready.preps.in`) is a deterministic 25-rule Agent-Readiness auditor, self-verifying `llms.txt` compiler, and hosted Streamable HTTP Model Context Protocol (MCP) bridge built on Cloudflare Workers, SQLite Durable Objects, and Workers AI.
+**AgentReady** (`https://agentready.pistacks.com`) is a deterministic 25-rule Agent-Readiness auditor, self-verifying `llms.txt` compiler, and hosted Streamable HTTP Model Context Protocol (MCP) bridge built on Cloudflare Workers, SQLite Durable Objects, and Workers AI.
 
 ## Core Capabilities
 
@@ -15,8 +15,8 @@
 2. **Self-Verifying `llms.txt` + Hosted MCP Bridge Compiler:**
    - Synthesizes spec-compliant `/llms.txt` and `/.well-known/mcp.json` using Workers AI (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`) with a deterministic structural fallback, then dry-runs all 25 verifier rules to prove the exact **Before → After** score gain.
 3. **Streamable HTTP MCP Endpoints:**
-   - Global MCP server: `POST https://agentready.preps.in/mcp` (`audit_domain_agent_readiness`, `compile_verified_llms_txt`)
-   - Per-domain hosted MCP bridges: `POST https://agentready.preps.in/mcp/:domain` (`get_domain_overview`, `search_domain_knowledge`)
+   - Global MCP server: `POST https://agentready.pistacks.com/mcp` (`audit_domain_agent_readiness`, `compile_verified_llms_txt`)
+   - Per-domain hosted MCP bridges: `POST https://agentready.pistacks.com/mcp/:domain` (`get_domain_overview`, `search_domain_knowledge`)
 
 ## Local Development & Verification
 

@@ -9,7 +9,7 @@ export default defineConfig({
       // Cover SELF.fetch and default fetchers, including background waitUntil tasks.
       miniflare: {
         outboundService(request) {
-          const ops = new URL(request.url).hostname === "ops.preps.in";
+          const ops = new URL(request.url).hostname === "ops.pistacks.com";
           return new Response(null, {
             status: ops ? 202 : 403,
             headers: { "X-Test-Outbound": "intercepted" },

@@ -3,11 +3,11 @@
   "name": "io.github.nsangwan/agentready",
   "title": "AgentReady",
   "description": "25-rule Agent-Readiness domain auditor, verified llms.txt compiler & hosted MCP bridge.",
-  "version": "1.0.0",
-  "websiteUrl": "https://agentready.preps.in",
+  "version": "1.0.1",
+  "websiteUrl": "https://agentready.pistacks.com",
   "icons": [
     {
-      "src": "https://agentready.preps.in/logo.png",
+      "src": "https://agentready.pistacks.com/logo.png",
       "mimeType": "image/png",
       "sizes": ["512x512"]
     }
@@ -19,7 +19,7 @@
   "remotes": [
     {
       "type": "streamable-http",
-      "url": "https://agentready.preps.in/mcp"
+      "url": "https://agentready.pistacks.com/mcp"
     }
   ]
 }

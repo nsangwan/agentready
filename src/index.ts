@@ -1,3 +1,4 @@
+import registry from "../server.json";
 import { compileAndVerifyBundle, searchBundleKnowledge } from "./compiler";
 import { AgentReadyDO } from "./do";
 import { captureSentryInBackground } from "./sentry";
@@ -40,7 +41,7 @@ const INDEXNOW_KEY = "a6e774ead72026f192b4c8d1e3a5f092";
 function proUpgrade(domain: string, checkoutUrl: string) {
   return {
     plan: "AgentReady Pro ($99/mo)",
-    hostedMcpBridgeUrl: `https://agentready.preps.in/mcp/${domain}`,
+    hostedMcpBridgeUrl: `https://agentready.pistacks.com/mcp/${domain}`,
     deliverables: [
       "Hosted Streamable HTTP MCP bridge for Claude, Cursor and ChatGPT",
       "Weekly drift alerts across all 25 rules",
@@ -110,7 +111,7 @@ function emitTelemetry(ctx: ExecutionContext, event: TelemetryEvent, fetcher: ty
     ...(event.kind === "error" && { errorName: safeText(event.errorName, 80), stack: safeText(event.stack, 900) }),
   };
   ctx.waitUntil(
-    fetcher("https://ops.preps.in/v1/ingest", {
+    fetcher("https://ops.pistacks.com/v1/ingest", {
       method: "POST",
       // Ops classifies an absent User-Agent as bot traffic.
       headers: { "Content-Type": "application/json", "User-Agent": "AgentReady/1.0" },
@@ -257,7 +258,7 @@ function buildOwnMcpManifest(appOrigin: string): Record<string, unknown> {
     },
     contact: {
       url: `${appOrigin}/docs`,
-      email: "ops@preps.in",
+      email: "hello@pistacks.com",
     },
     capabilities: {
       tools: {
@@ -278,7 +279,7 @@ function buildOwnOpenApi(appOrigin: string): Record<string, unknown> {
         "Deterministic 25-rule Agent-Readiness auditor, self-verifying llms.txt compiler, and hosted Streamable HTTP MCP bridge.",
       contact: {
         name: "AgentReady Support",
-        email: "ops@preps.in",
+        email: "hello@pistacks.com",
         url: `${appOrigin}/docs`,
       },
     },
@@ -586,7 +587,7 @@ async function handleGlobalMcpMessage(
         },
         serverInfo: {
           name: "io.github.nsangwan/agentready",
-          version: "1.0.0",
+          version: registry.version,
         },
         instructions:
           "Use audit_domain_agent_readiness to verify any public domain across 25 deterministic rules, and compile_verified_llms_txt to synthesize and self-verify /llms.txt + /.well-known/mcp.json.",
@@ -761,7 +762,7 @@ async function handleDomainMcpMessage(
         },
         serverInfo: {
           name: `io.agentready.bridge/${domain}`,
-          version: "1.0.0",
+          version: registry.version,
         },
         instructions: `Hosted MCP knowledge & overview bridge for ${domain}.`,
       },
@@ -872,6 +873,13 @@ export async function handleWorkerRequest(
   ctx: ExecutionContext,
   overrides?: FetcherOverride,
 ): Promise<Response> {
+  if (request.method === "GET" || request.method === "HEAD") {
+    const url = new URL(request.url);
+    if (url.hostname === "agentready.preps.in") {
+      return Response.redirect(`${registry.websiteUrl}${url.pathname}${url.search}`, 301);
+    }
+  }
+
   if (request.method !== "HEAD") {
     return routeRequest(request, env, ctx, overrides);
   }
