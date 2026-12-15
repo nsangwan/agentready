@@ -867,6 +867,111 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     "/robots.txt": { status: 200, contentType: "text/plain", body: STANDARD_ROBOTS_TXT },
   });
 
+  const product = "5286d9b4-c356-4d49-b142-e2e0c043054f";
+  const benefit = "9b4ac3fb-17d7-4350-8de1-28c8ad177d07";
+  const origin = "https://agentready.pistacks.com";
+
+  async function sendStandard(configured: string, signingKey: string, productId = product, age = 0) {
+    const body = JSON.stringify({
+      type: "order.paid",
+      data: { product_id: productId, metadata: {}, license_key: "AGRD-UNASSIGNED" },
+    });
+    const id = crypto.randomUUID();
+    const ts = Math.floor(Date.now() / 1000) - age;
+    const sig = await signHmacBase64(signingKey, `${id}.${ts}.${body}`);
+    return invokeWorker(new Request(origin + "/api/webhooks/polar", {
+      method: "POST", body,
+      headers: {
+        "Webhook-ID": id,
+        "Webhook-Timestamp": String(ts),
+        "Webhook-Signature": `v1,invalid v1,${sig}`,
+      },
+    }), { polarSecret: configured });
+  }
+
+  it.each([
+    [secret, secret],
+    ["whsec_" + btoa(secret), secret],
+    ["whsec_" + secret, secret],
+    ["whsec_" + secret, "whsec_" + secret],
+  ])("accepts Standard Webhooks secret variant %# for Checkout Link orders without a workspace", async (configured, key) => {
+    const response = await sendStandard(configured, key);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, mode: "license_key_activation" });
+    const check = await env.AGENT_DO.getByName("__billing__").verifyLicenseKey("AGRD-UNASSIGNED");
+    expect(check).toMatchObject({ data: { valid: false } });
+  });
+
+  it("authenticates other products before ignoring them and rejects stale timestamps", async () => {
+    expect((await sendStandard(secret, "wrong", "other")).status).toBe(401);
+    expect((await sendStandard(secret, secret, product, 301)).status).toBe(401);
+    const response = await sendStandard(secret, secret, "other");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, ignored: "other_product" });
+  });
+
+  function activate(licenseKey: string, externalFetcher: typeof fetch) {
+    return invokeWorker(new Request(origin + "/api/v1/billing/activate-license", {
+      method: "POST", body: JSON.stringify({ licenseKey }),
+    }), { externalFetcher });
+  }
+
+  it("validates with Polar and enables Pro only for the session or key holder", async () => {
+    const key = "AGRD-ACTIVATE-TEST";
+    const response = await activate(" " + key + " ", async (url, init) => {
+      expect(String(url)).toBe("https://api.polar.sh/v1/customer-portal/license-keys/validate");
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toEqual({
+        key, organization_id: "2ac2e0b7-0186-4cc8-bf1c-108d1e3171ab", benefit_id: benefit,
+      });
+      return Response.json({ status: "granted", benefit_id: benefit, expires_at: null });
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, tier: "pro" });
+    const cookie = response.headers.get("set-cookie")!;
+    expect(cookie).toContain("HttpOnly");
+    expect(cookie).not.toContain(key);
+    async function compile(headers: Record<string, string>) {
+      const res = await invokeWorker(new Request(origin + "/api/v1/compile", {
+        method: "POST", headers, body: JSON.stringify({ domain: "buyer-example.com" }),
+      }), { externalFetcher: proDomainFetcher });
+      return (await res.json<{ bundle: { tier: string } }>()).bundle.tier;
+    }
+    expect(await compile({ Cookie: cookie.split(";")[0] })).toBe("pro");
+    expect(await compile({ "X-AgentReady-License": key })).toBe("pro");
+    expect(await compile({})).toBe("free");
+
+    const body = JSON.stringify({ type: "subscription.revoked", data: { product_id: product, license_key: key } });
+    const revoked = await invokeWorker(new Request(origin + "/api/webhooks/polar", {
+      method: "POST", body, headers: { "x-polar-signature": await signHmacHex(secret, body) },
+    }), { polarSecret: secret });
+    expect(revoked.status).toBe(200);
+    const billing = env.AGENT_DO.getByName("__billing__");
+    expect(await billing.hasProSession(cookie.split(";")[0].split("=")[1])).toBe(false);
+    expect(await billing.verifyLicenseKey(key)).toMatchObject({ data: { valid: false } });
+  });
+
+  it("enforces stored expiration for both the key and browser session", async () => {
+    const billing = env.AGENT_DO.getByName("__billing__");
+    await billing.activateProSession("AGRD-PAST", "past-session", Date.now() - 1000);
+    expect(await billing.hasProSession("past-session")).toBe(false);
+    expect(await billing.verifyLicenseKey("AGRD-PAST")).toMatchObject({ data: { valid: false } });
+  });
+
+  it.each([
+    [200, { status: "revoked" }],
+    [200, { benefit_id: "other" }],
+    [200, { expires_at: "2020-01-01T00:00:00Z" }],
+    [200, { expires_at: "invalid" }],
+    [403, {}],
+    [503, {}],
+  ] as const)("refuses invalid Polar response %#", async (status, fields) => {
+    const response = await activate("AGRD-BAD", async () =>
+      Response.json({ status: "granted", benefit_id: benefit, ...fields }, { status }));
+    expect(response.status).toBe(status === 503 ? 502 : 403);
+    expect(response.headers.has("set-cookie")).toBe(false);
+  });
+
   it("rejects unsigned or tampered Polar webhook requests with HTTP 401", async () => {
     const res = await invokeWorker(
       new Request("https://agentready.pistacks.com/api/webhooks/polar", {
@@ -892,7 +997,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
         product_id: "5286d9b4-c356-4d49-b142-e2e0c043054f",
         license_key: licenseKey,
         customer: { email: "cto@pro-customer.io" },
-        metadata: { domain: proDomain },
+        metadata: { domain: proDomain, workspace_id: proDomain },
       },
     });
     const whId = "msg_polar_001";
@@ -944,7 +1049,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
       data: {
         id: "sub_9001_rev",
         license_key: licenseKey,
-        metadata: { domain: proDomain },
+        metadata: { domain: proDomain, workspace_id: proDomain },
       },
     });
     const hexSig = await signHmacHex(secret, revokeBody);

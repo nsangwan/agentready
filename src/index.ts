@@ -362,6 +362,47 @@ async function verifyHmacSha256(keyBytes: Uint8Array, signatureBytes: Uint8Array
   return crypto.subtle.verify("HMAC", cryptoKey, signatureBytes, new TextEncoder().encode(message));
 }
 
+const POLAR_BENEFIT_ID = "9b4ac3fb-17d7-4350-8de1-28c8ad177d07";
+const POLAR_ORGANIZATION_ID = "2ac2e0b7-0186-4cc8-bf1c-108d1e3171ab";
+
+async function activatePolarLicense(request: Request, env: WorkerEnv, fetcher: typeof fetch): Promise<Response> {
+  const body = await request.json<{ licenseKey?: unknown }>().catch(() => null);
+  const key = typeof body?.licenseKey === "string" ? body.licenseKey.trim() : "";
+  if (!/^AGRD-\S{1,250}$/.test(key)) {
+    return jsonResponse({ ok: false, error: "Enter an AGRD- license key." }, 400);
+  }
+
+  const denied = () => jsonResponse({ ok: false, error: "This key is invalid, expired, or inactive." }, 403);
+  const unavailable = () => jsonResponse({ ok: false, error: "Polar validation is unavailable. Please try again." }, 502);
+  let validUntil = Date.now() + 30 * 86_400_000;
+  try {
+    const response = await fetcher("https://api.polar.sh/v1/customer-portal/license-keys/validate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key, organization_id: POLAR_ORGANIZATION_ID, benefit_id: POLAR_BENEFIT_ID }),
+      redirect: "error",
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) return response.status >= 500 || response.status === 429 ? unavailable() : denied();
+    const license = await response.json<{ benefit_id: string; status: string; expires_at?: string | null }>();
+    if (license?.benefit_id !== POLAR_BENEFIT_ID || license.status !== "granted") return denied();
+    if (license.expires_at != null) {
+      const expiry = typeof license.expires_at === "string" ? Date.parse(license.expires_at) : NaN;
+      if (!Number.isFinite(expiry) || expiry <= Date.now()) return denied();
+      validUntil = Math.min(validUntil, expiry);
+    }
+  } catch {
+    return unavailable();
+  }
+
+  const session = crypto.randomUUID();
+  await env.AGENT_DO.getByName("__billing__").activateProSession(key, session, validUntil);
+  return jsonResponse({ ok: true, tier: "pro" }, 200, {
+    "Cache-Control": "no-store",
+    "Set-Cookie": `__Host-agentready=${session}; Path=/; Secure; HttpOnly; SameSite=Strict; Expires=${new Date(validUntil).toUTCString()}`,
+  });
+}
+
 async function verifyPolarWebhookSignature(
   request: Request,
   rawBody: string,
@@ -372,7 +413,9 @@ async function verifyPolarWebhookSignature(
 
   const candidateKeyBytes: Uint8Array[] = [new TextEncoder().encode(trimmedSecret)];
   if (trimmedSecret.startsWith("whsec_")) {
-    const decoded = base64ToBytes(trimmedSecret.slice("whsec_".length));
+    const suffix = trimmedSecret.slice("whsec_".length);
+    candidateKeyBytes.push(new TextEncoder().encode(suffix));
+    const decoded = base64ToBytes(suffix);
     if (decoded) candidateKeyBytes.push(decoded);
   } else if (trimmedSecret.startsWith("polar_whs_")) {
     const decoded = base64ToBytes(trimmedSecret.slice("polar_whs_".length));
@@ -383,16 +426,16 @@ async function verifyPolarWebhookSignature(
   }
 
   // 1. Standard Webhooks (webhook-id + webhook-timestamp + webhook-signature: v1,<base64>)
-  const whId = request.headers.get("webhook-id");
-  const whTs = request.headers.get("webhook-timestamp");
-  const whSig = request.headers.get("webhook-signature");
+  const whId = request.headers.get("webhook-id")?.trim();
+  const whTs = request.headers.get("webhook-timestamp")?.trim();
+  const whSig = request.headers.get("webhook-signature")?.trim();
   if (whId && whTs && whSig) {
     const tsNum = Number(whTs);
-    if (!Number.isFinite(tsNum) || Math.abs(Date.now() / 1000 - tsNum) > 300) {
+    if (!/^\d+$/.test(whTs) || Math.abs(Math.floor(Date.now() / 1000) - tsNum) > 300) {
       return false;
     }
     const signedPayload = `${whId}.${whTs}.${rawBody}`;
-    const parts = whSig.split(/\s+/);
+    const parts = whSig.split(/,?\s+/);
     for (const part of parts) {
       const [ver, b64] = part.split(",");
       if (ver === "v1" && b64) {
@@ -468,6 +511,7 @@ async function executeAndPersistAudit(
 async function executeAndPersistCompile(params: {
   rawDomain: string;
   licenseKey?: string;
+  billingSession?: string;
   env: WorkerEnv;
   appOrigin: string;
   fetcher?: typeof fetch;
@@ -489,6 +533,8 @@ async function executeAndPersistCompile(params: {
     if (check.ok && check.data.valid) {
       externalProVerified = true;
     }
+  } else if (params.billingSession) {
+    externalProVerified = await params.env.AGENT_DO.getByName("__billing__").hasProSession(params.billingSession);
   }
 
   const domainStub = params.env.AGENT_DO.getByName(domain);
@@ -1210,6 +1256,10 @@ async function routeRequest(
       return jsonResponse({ ok: true, report: result.report }, 200);
     }
 
+    if (method === "POST" && path === "/api/v1/billing/activate-license") {
+      return await activatePolarLicense(request, env, fetcher);
+    }
+
     if (method === "POST" && path === "/api/v1/compile") {
       let body: { domain?: string; licenseKey?: string };
       try {
@@ -1225,6 +1275,7 @@ async function routeRequest(
       const compiled = await executeAndPersistCompile({
         rawDomain,
         licenseKey,
+        billingSession: request.headers.get("cookie")?.match(/(?:^|;\s*)__Host-agentready=([a-f0-9-]{36})(?:;|$)/)?.[1],
         env,
         appOrigin,
         fetcher: probeFetcherFor(rawDomain),
@@ -1315,6 +1366,10 @@ async function routeRequest(
         eventPayload.data && typeof eventPayload.data === "object"
           ? (eventPayload.data as Record<string, unknown>)
           : {};
+      const productId = dataObj.product_id ?? eventPayload.product_id;
+      if (productId != null && productId !== env.POLAR_PRODUCT_ID) {
+        return jsonResponse({ ok: true, ignored: "other_product" });
+      }
       const eventId =
         request.headers.get("webhook-id") ||
         (typeof dataObj.id === "string" ? `${eventType}:${dataObj.id}` : crypto.randomUUID());
@@ -1357,19 +1412,20 @@ async function routeRequest(
         "";
 
       const normDom = rawDomain ? normalizeAndValidateDomain(rawDomain) : null;
-      const cleanDomain = normDom && normDom.ok ? normDom.domain : "";
-      const productId =
-        (typeof dataObj.product_id === "string" && dataObj.product_id) || env.POLAR_PRODUCT_ID;
+      const licenseOnly = productId === env.POLAR_PRODUCT_ID &&
+        (typeof metaObj.workspace_id !== "string" || !metaObj.workspace_id.trim());
+      const cleanDomain = !licenseOnly && normDom?.ok ? normDom.domain : "";
 
+      // Keep payment deduplication and key revocations, but never grant an unassigned order.
       const billingStub = env.AGENT_DO.getByName("__billing__");
       const recorded = await billingStub.recordBillingEntitlement({
         eventId,
         eventType,
-        licenseKey,
+        licenseKey: licenseOnly && !isRevoke ? undefined : licenseKey,
         customerEmail,
         domain: cleanDomain,
         status,
-        productId,
+        productId: env.POLAR_PRODUCT_ID,
       });
 
       if (cleanDomain) {
@@ -1379,7 +1435,7 @@ async function routeRequest(
           licenseKeyPrefix: recorded.ok ? recorded.data.keyPrefix : "AGRD-PRO",
           customerEmail,
           status,
-          productId,
+          productId: env.POLAR_PRODUCT_ID,
           updatedAt: new Date().toISOString(),
         });
       }
@@ -1393,6 +1449,7 @@ async function routeRequest(
         }, fetcher);
       }
 
+      if (licenseOnly) return jsonResponse({ ok: true, mode: "license_key_activation" });
       return jsonResponse({
         ok: true,
         eventType,

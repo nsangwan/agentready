@@ -61,6 +61,11 @@ main{padding:2.5rem 0 4rem}
   .audit-form>*{width:100%;min-width:0}
   .hero{grid-template-columns:minmax(0,1fr)}
 }
+#activation{margin-block:1.5rem}
+#activation summary{cursor:pointer;font-weight:650}
+#activation[open]{border-left:5px solid var(--signal)}
+#activation p{margin:.5rem 0 .9rem;color:var(--ink-2)}
+#activation [role=status]:not(:empty){margin-top:.75rem;font-weight:600}
 .pro-panel{margin-top:1.25rem;padding:1rem;background:var(--muted-bg);border-radius:12px;overflow-wrap:anywhere}
 .hero{display:grid;gap:1.5rem;margin-bottom:2rem}
 .hero h1{font-size:clamp(1.85rem,3.4vw,2.65rem)}
@@ -192,6 +197,15 @@ export function renderLayout(opts: LayoutOptions): string {
   </header>
   <main class="wrap">
     ${opts.bodyHtml}
+    <details class="card" id="activation">
+      <summary>Activate Polar License Key</summary>
+      <p>Paste the AGRD- key from your Polar customer portal to unlock AgentReady Pro in this browser.</p>
+      <form class="audit-form" id="activate-license" method="post">
+        <input type="password" aria-label="Polar license key" placeholder="AGRD-..." required maxlength="255" autocomplete="off">
+        <button class="btn btn-sig" type="submit">Activate Pro</button>
+      </form>
+      <div role="status"></div>
+    </details>
   </main>
   <footer class="ftr">
     <div class="wrap ftr-in">
@@ -209,6 +223,44 @@ export function renderLayout(opts: LayoutOptions): string {
     </div>
   </footer>
   <script>
+    (function() {
+      const panel = document.getElementById("activation");
+      const form = document.getElementById("activate-license");
+      const input = form.querySelector("input");
+      const button = form.querySelector("button");
+      const status = panel.querySelector("[role=status]");
+      if (new URLSearchParams(location.search).get("checkout") === "success") {
+        panel.parentNode.prepend(panel);
+        panel.open = true;
+        input.focus({ preventScroll: true });
+      }
+      form.addEventListener("submit", async function(event) {
+        event.preventDefault();
+        button.disabled = true;
+        status.textContent = "Checking your key with Polar…";
+        try {
+          const response = await fetch("/api/v1/billing/activate-license", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ licenseKey: input.value.trim() })
+          });
+          const result = await response.json();
+          if (!response.ok || !result.ok) {
+            status.textContent = result.error || "Check your key and try again.";
+            return;
+          }
+          form.reset();
+          form.style.display = "none";
+          panel.querySelector("p").hidden = true;
+          status.textContent = "AgentReady Pro is active in this browser.";
+          status.style.color = "var(--pass)";
+        } catch {
+          status.textContent = "Could not check your key. Please try again.";
+        } finally {
+          button.disabled = false;
+        }
+      });
+    })();
     document.addEventListener("click", function(ev) {
       var up = ev.target && ev.target.closest ? ev.target.closest("[data-upgrade-cta]") : null;
       if (up && navigator.sendBeacon) {
@@ -999,6 +1051,7 @@ export function renderDocsPage(opts: { appOrigin: string; polarCheckoutUrl: stri
       <h2 style="margin-top:1.5rem">3. REST Audit &amp; Compiler Endpoints</h2>
       <ul>
         <li><code>POST /api/v1/audit</code> — Body: <code>{"domain": "example.com"}</code>. Executes SSRF-safe 6s concurrent probes and returns the full 25-rule <code>AuditReport</code> JSON.</li>
+        <li><code>POST /api/v1/billing/activate-license</code> — Send <code>{"licenseKey":"AGRD-..."}</code> to validate your Polar key. Pro access lasts up to 30 days or until the key expires, whichever comes first. Reactivate to renew access.</li>
         <li><code>POST /api/v1/compile</code> — Body: <code>{"domain": "example.com"}</code> (optional header <code>X-AgentReady-License: AGRD-...</code>). Synthesizes <code>/llms.txt</code> and <code>/.well-known/mcp.json</code>, dry-runs the 25-rule verifier, and returns the Before &rarr; After diff.</li>
         <li><code>GET /badge/:domain.svg</code> — Edge-cached dynamic SVG badge for GitHub READMEs and documentation footers.</li>
       </ul>

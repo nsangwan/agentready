@@ -123,6 +123,14 @@ export class AgentReadyDO extends DurableObject<Env> {
           updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS pro_sessions (
+          session_hash TEXT PRIMARY KEY,
+          key_hash TEXT NOT NULL,
+          valid_until INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS pro_sessions_key ON pro_sessions(key_hash);
+        CREATE INDEX IF NOT EXISTS pro_sessions_expiry ON pro_sessions(valid_until);
+
         CREATE TABLE IF NOT EXISTS webhook_events (
           event_id TEXT PRIMARY KEY,
           event_type TEXT NOT NULL,
@@ -369,6 +377,7 @@ export class AgentReadyDO extends DurableObject<Env> {
       const trimmed = params.licenseKey.trim();
       keyPrefix = trimmed.slice(0, 9);
       const hash = await sha256Hex(trimmed);
+      if (params.status === "revoked") this.ctx.storage.sql.exec("DELETE FROM pro_sessions WHERE key_hash = ?", hash);
       this.ctx.storage.sql.exec(
         `INSERT INTO licenses (key_hash, key_prefix, customer_email, domain, status, product_id, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -398,6 +407,22 @@ export class AgentReadyDO extends DurableObject<Env> {
     };
   }
 
+  async activateProSession(key: string, session: string, validUntil: number): Promise<void> {
+    const [sessionHash, keyHash] = await Promise.all([sha256Hex(session), sha256Hex(key)]);
+    this.ctx.storage.sql.exec("DELETE FROM pro_sessions WHERE valid_until <= ?", Date.now());
+    this.ctx.storage.sql.exec(
+      "INSERT INTO pro_sessions (session_hash, key_hash, valid_until) VALUES (?, ?, ?)",
+      sessionHash, keyHash, validUntil,
+    );
+  }
+
+  async hasProSession(session: string): Promise<boolean> {
+    return this.ctx.storage.sql.exec(
+      "SELECT 1 FROM pro_sessions WHERE session_hash = ? AND valid_until > ?",
+      await sha256Hex(session), Date.now(),
+    ).toArray().length > 0;
+  }
+
   async verifyLicenseKey(
     licenseKey: string,
     targetDomain?: string,
@@ -410,6 +435,12 @@ export class AgentReadyDO extends DurableObject<Env> {
       };
     }
     const hash = await sha256Hex(trimmed);
+    const activated = this.ctx.storage.sql.exec(
+      "SELECT 1 FROM pro_sessions WHERE key_hash = ? AND valid_until > ? LIMIT 1", hash, Date.now(),
+    ).toArray();
+    if (activated.length) {
+      return { ok: true, data: { valid: true, domain: "", keyPrefix: trimmed.slice(0, 9) } };
+    }
     const rows = this.ctx.storage.sql
       .exec<LicenseRow>(
         "SELECT * FROM licenses WHERE key_hash = ? AND status = 'active' LIMIT 1",
