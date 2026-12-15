@@ -49,7 +49,7 @@ function proUpgrade(domain: string, checkoutUrl: string) {
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, HEAD, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers":
     "Content-Type, Authorization, X-AgentReady-License, Mcp-Session-Id, MCP-Protocol-Version",
 };
@@ -862,6 +862,21 @@ async function handleDomainMcpMessage(
 }
 
 export async function handleWorkerRequest(
+  request: Request,
+  env: WorkerEnv,
+  ctx: ExecutionContext,
+  overrides?: FetcherOverride,
+): Promise<Response> {
+  if (request.method !== "HEAD") {
+    return routeRequest(request, env, ctx, overrides);
+  }
+
+  const get = new Request(request, { method: "GET" });
+  const response = await routeRequest(get, env, ctx, overrides);
+  return new Response(null, response);
+}
+
+async function routeRequest(
   request: Request,
   env: WorkerEnv,
   ctx: ExecutionContext,

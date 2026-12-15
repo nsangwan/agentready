@@ -949,6 +949,31 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     expect(afterRevoke.status).toBe(402);
   });
 
+  it.each([
+    ["/", 200],
+    ["/llms.txt", 200],
+    ["/pricing", 200],
+    ["/missing-route", 404],
+    ["/mcp", 405],
+  ] as const)("returns GET headers and no body for HEAD %s", async (path, status) => {
+    const url = `https://agentready.preps.in${path}`;
+    const get = await invokeWorker(new Request(url));
+    const head = await invokeWorker(new Request(url, { method: "HEAD" }));
+
+    expect(head.status).toBe(status);
+    expect(head.status).toBe(get.status);
+    expect([...head.headers]).toEqual([...get.headers]);
+    expect(head.body).toBeNull();
+    expect(await head.text()).toBe("");
+  });
+
+  it("advertises HEAD in CORS preflight responses", async () => {
+    const response = await invokeWorker(
+      new Request("https://agentready.preps.in/llms.txt", { method: "OPTIONS" }),
+    );
+    expect(response.headers.get("access-control-allow-methods")?.split(/,\s*/)).toContain("HEAD");
+  });
+
   it("serves /llms.txt, /.well-known/mcp.json, /robots.txt, and /openapi.json with CORS and valid schemas", async () => {
     const llms = await SELF.fetch("https://agentready.preps.in/llms.txt");
     expect(llms.status).toBe(200);
