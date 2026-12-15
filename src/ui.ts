@@ -183,6 +183,7 @@ export function renderLayout(opts: LayoutOptions): string {
       <nav class="nav" aria-label="Primary navigation">
         ${navLink("/", "Audit Workbench")}
         ${navLink("/leaderboard", "Benchmark")}
+        ${navLink("/b2b-agency-api", "Agencies")}
         ${navLink("/docs", "MCP & API Docs")}
         ${navLink("/pricing", "Pricing")}
         <a class="btn btn-sig" href="${escapeHtml(opts.polarCheckoutUrl)}" data-upgrade-cta="header">Upgrade to Pro — $99/mo</a>
@@ -873,6 +874,22 @@ export function renderLeaderboardPage(opts: {
         </div>
         <a class="btn btn-ink" href="/">${ICONS.search}<span>Audit Another Domain</span></a>
       </div>
+      <h2>Head-to-head comparisons</h2>
+      <form id="compare" class="audit-form">
+        <input required name="first" aria-label="First domain" placeholder="cloudflare.com" spellcheck="false">
+        <input required name="second" aria-label="Second domain" placeholder="stripe.com" spellcheck="false">
+        <button class="btn btn-sig">Compare domains</button>
+      </form>
+      <script>
+        document.getElementById("compare").addEventListener("submit", function(event) {
+          event.preventDefault();
+          const hosts = Array.from(this.querySelectorAll("input"), input => encodeURIComponent(input.value.trim()));
+          location.assign("/compare/" + hosts.join("/"));
+        });
+      </script>
+      <div class="samples" style="margin-bottom:1.25rem">
+        ${comparisons.map(c => `<a class="chip" href="${c.path}">${c.label}</a>`).join("")}
+      </div>
       <div tabindex="0" role="region" aria-labelledby="lb-caption" class="table-wrapper">
         <table>
           <caption id="lb-caption">Live Agent-Readiness benchmark (${opts.entries.length} verified domains)</caption>
@@ -1037,5 +1054,181 @@ export function renderLegalPage(opts: {
     currentPath: path,
     polarCheckoutUrl: opts.polarCheckoutUrl,
     bodyHtml,
+  });
+}
+
+export const comparisons = [
+  ["cloudflare.com", "stripe.com"],
+  ["monday.com", "linear.app"],
+  ["resend.com", "twilio.com"],
+  ["vercel.com", "github.com"],
+].map(([a, b]) => ({ path: `/compare/${a}/${b}`, label: `${a} vs ${b}` }));
+
+type PageOptions = { appOrigin: string; polarCheckoutUrl: string };
+
+export function renderComparisonPage({ a, b, appOrigin, polarCheckoutUrl }: PageOptions & {
+  a: AuditReport;
+  b: AuditReport;
+}): string {
+  const delta = Math.abs(a.totalScore - b.totalScore);
+  const winner = delta === 0 ? null : a.totalScore > b.totalScore ? a : b;
+  const result = winner ? `${winner.domain} leads by ${delta} point${delta === 1 ? "" : "s"}` : "Tie · 0 points apart";
+  const url = `${appOrigin}/compare/${a.domain}/${b.domain}`;
+  const badge = `[![AgentReady: ${a.domain} vs ${b.domain}](${appOrigin}/badge/${(winner ?? a).domain}.svg)](${url})`;
+  const score = (report: AuditReport) => `
+    <div>
+      <a class="mono" href="/audit/${escapeHtml(report.domain)}">${escapeHtml(report.domain)}</a>
+      <div><strong class="score-big">${report.totalScore}</strong> /100
+        ${winner === report ? '<span class="grade-pill">Winner</span>' : ""}</div>
+      <div class="track"><div style="width:${report.totalScore}%"></div></div>
+      <small>Audited ${escapeHtml(report.auditedAt.slice(0, 10))}</small>
+    </div>`;
+  const cell = (report: AuditReport, rule: RuleResult, other: RuleResult) => {
+    const gap = other.pointsEarned - rule.pointsEarned;
+    return `<td data-label="${escapeHtml(report.domain)}">
+      ${renderStatusBadge(rule.status)} <b>${rule.pointsEarned}/${rule.maxPoints}</b>
+      ${gap > 0 ? `<strong style="color:var(--fail)">−${gap} pts</strong>` : ""}
+      <details ${gap > 0 ? "open" : ""}>
+        <summary>${gap > 0 ? "How to close the gap" : "Evidence"}</summary>
+        ${escapeHtml(rule.evidence)}
+        ${rule.status !== "pass" ? `<div><b>Fix</b> · ${escapeHtml(rule.fix)}</div>` : ""}
+      </details>
+    </td>`;
+  };
+  const byId = new Map(b.rules.map(rule => [rule.id, rule]));
+  const rows = a.pillars.map(pillar => `
+    <tbody>
+      <tr><th scope="rowgroup" colspan="3" style="background:var(--muted-bg)">${escapeHtml(pillar.title)} · ${pillar.maxPoints} pts</th></tr>
+      ${a.rules.filter(rule => rule.pillar === pillar.id).map(left => {
+        const right = byId.get(left.id)!;
+        return `<tr data-rule="${left.id}">
+          <th scope="row"><small class="mono">${left.id}</small><br>${escapeHtml(left.title)}</th>
+          ${cell(a, left, right)}${cell(b, right, left)}
+        </tr>`;
+      }).join("")}
+    </tbody>`).join("");
+  return renderLayout({
+    title: `${a.domain} vs ${b.domain} — AgentReady`,
+    description: `${result} across 25 agent-readiness checks. Compare evidence and fixes for both domains.`,
+    canonicalUrl: url,
+    currentPath: "/leaderboard",
+    polarCheckoutUrl,
+    bodyHtml: `
+      <style>
+        .battle{overflow-wrap:anywhere}
+        style+.battle{margin-top:1.25rem}
+        .battle a.mono{color:var(--ink);font-weight:bold}
+        .scores{display:grid;grid-template-columns:1fr 1fr;gap:6%;margin:1.25rem 0}
+        .scores>div{display:grid;grid-row:span 4;grid-template-rows:subgrid;row-gap:0}
+        .scores .score-big{display:inline-block;margin:.5rem 0}
+        .track{background:var(--muted-bg);border-radius:5px;overflow:hidden}
+        .track div{background:var(--ink);height:8px}
+        .scores .grade-pill{margin-bottom:.4rem}
+        .scores :has(>.grade-pill)+.track div{background:var(--signal)}
+        .battle small,.battle details{color:var(--ink-3)}
+        .battle summary{cursor:pointer;color:var(--ink-2);margin:.3rem 0}
+        .battle .btn{text-align:center;padding:.55rem .85rem}
+      </style>
+      <section class="card battle">
+        <div class="mono">AGENT READINESS / HEAD-TO-HEAD</div>
+        <h1>${escapeHtml(result)}</h1>
+        <div class="scores">${score(a)}${score(b)}</div>
+        <div class="samples">
+          <a class="btn btn-sig" href="${escapeHtml(polarCheckoutUrl)}" data-ops-upgrade="compare-page" data-upgrade-cta="compare-page">${winner ? "Fix the Losing Domain in 60s with AgentReady Pro ($99/mo)" : "Improve Both Domains with AgentReady Pro ($99/mo)"}</a>
+          <button class="btn btn-sec" data-copy-target="share-url">Copy share URL</button>
+          <button class="btn btn-sec" data-copy-target="share-badge">Copy Markdown badge</button>
+        </div>
+        <details><summary>Share link and Markdown</summary>
+          <code id="share-url">${escapeHtml(url)}</code><br>
+          <code id="share-badge">${escapeHtml(badge)}</code>
+        </details>
+      </section>
+      <section class="card battle">
+        <h2>25 rules, side by side</h2>
+        <p>Point gaps show where agents may struggle to crawl, read or use a site. They don’t measure traffic lost.</p>
+        <div class="table-wrapper"><table style="table-layout:fixed">
+          <thead><tr><th scope="col">Rule</th><th scope="col">${escapeHtml(a.domain)}</th><th scope="col">${escapeHtml(b.domain)}</th></tr></thead>
+          ${rows}
+        </table></div>
+      </section>`,
+  });
+}
+
+export function renderAgencyPage({ appOrigin, polarCheckoutUrl }: PageOptions): string {
+  return renderLayout({
+    title: "Bulk agent-readiness audits for DevRel and AI-SEO agencies — AgentReady",
+    description: "Audit 20–200 client domains with REST or MCP, compile llms.txt and connect a hosted MCP bridge for each client.",
+    canonicalUrl: appOrigin + "/b2b-agency-api",
+    currentPath: "/b2b-agency-api",
+    polarCheckoutUrl,
+    bodyHtml: `
+      <section class="card" style="margin-top:1.25rem">
+        <div class="mono">FOR DEVREL TEAMS &amp; AI-SEO AGENCIES</div>
+        <h1>Audit your clients’ sites for AI agents</h1>
+        <p class="lead">Managing 20–200 client domains? Check all 25 rules across your portfolio, then open each scorecard to see which fixes to prioritize.</p>
+        <form id="bulk" style="margin-top:1rem">
+          <label for="domains"><b>Client domains</b> · one per line or comma-separated</label>
+          <textarea id="domains" required rows="4" spellcheck="false" class="mono" style="display:block;width:100%;padding:.8rem;border:1px solid var(--line);border-radius:8px;margin:.5rem 0" placeholder="example.com&#10;example.org"></textarea>
+          <div class="samples">
+            <button class="btn btn-ink">Run bulk audit</button>
+            Audits appear on the public benchmark. Submit only public domains.
+          </div>
+        </form>
+        <div id="progress" role="status"></div>
+        <ol id="results" style="overflow-wrap:anywhere"></ol>
+      </section>
+      <section class="card" style="overflow-wrap:anywhere">
+        <h2>Automate audits with REST or MCP</h2>
+        <p>Send one <code>POST /api/v1/audit</code> per domain. Save <code>report.totalScore</code> and <code>report.rules</code> before each release and rerun after deployment.</p>
+        <pre>curl -sS ${escapeHtml(appOrigin)}/api/v1/audit \\
+  -H 'Content-Type: application/json' -d '{"domain":"example.com"}'</pre>
+        <p>Connect your Streamable HTTP client to <code>${escapeHtml(appOrigin)}/mcp</code>. Call <code>audit_domain_agent_readiness</code> to check a site.</p>
+        <h2>Publish a verified index and hosted MCP bridge</h2>
+        <p>Call <code>compile_verified_llms_txt</code> or <code>POST /api/v1/compile</code> with the same domain. For Pro REST calls, send your key in <code>X-AgentReady-License</code> from your server.</p>
+        <p>Host <code>bundle.llmsTxt</code> at the client’s <code>/llms.txt</code>. AgentReady hosts the bridge at <code>/mcp/:domain</code>. Give the client <code>bundle.hostedMcpEndpoint</code> to connect their tools.</p>
+        <div class="samples">
+          <a class="btn btn-sig" data-upgrade-cta="agency-page" data-ops-upgrade="agency-page" href="${escapeHtml(polarCheckoutUrl)}">Get AgentReady Pro · $99/mo</a>
+          <a class="btn btn-sec" href="/docs">REST &amp; MCP docs</a>
+        </div>
+      </section>
+      <script>
+        document.getElementById("bulk").addEventListener("submit", async function(event) {
+          event.preventDefault();
+          const input = document.getElementById("domains");
+          const domains = [...new Set(input.value.toLowerCase().split(/[\\s,]+/).filter(Boolean))];
+          const progress = document.getElementById("progress");
+          const results = document.getElementById("results");
+          if (!domains.length || domains.length > 200) {
+            progress.textContent = "Enter 1 to 200 unique domains.";
+            return;
+          }
+          const button = this.querySelector("button");
+          button.disabled = input.disabled = true;
+          results.replaceChildren();
+          let passed = 0;
+          for (const domain of domains) {
+            progress.textContent = "Auditing " + (results.childElementCount + 1) + " of " + domains.length;
+            const item = document.createElement("li");
+            try {
+              const response = await fetch("/api/v1/audit", {
+                method: "POST", headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({domain})
+              });
+              const data = await response.json();
+              if (!response.ok || !data.ok) throw new Error(data.error || "Audit failed");
+              const link = document.createElement("a");
+              link.href = "/audit/" + encodeURIComponent(data.report.domain);
+              link.textContent = data.report.domain + " · " + data.report.totalScore + "/100";
+              item.append(link);
+              passed++;
+            } catch (error) {
+              item.textContent = domain + " · " + error.message;
+            }
+            results.append(item);
+          }
+          progress.textContent = passed + " of " + domains.length + " audits completed successfully.";
+          button.disabled = input.disabled = false;
+        });
+      </script>`,
   });
 }

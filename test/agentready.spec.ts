@@ -1243,3 +1243,72 @@ describe("diagnostic discovery", () => {
     }
   });
 });
+
+describe("Head-to-head comparisons and agency audits", () => {
+  const origin = "https://agentready.preps.in";
+  const pairs = [
+    "/compare/cloudflare.com/stripe.com",
+    "/compare/monday.com/linear.app",
+    "/compare/resend.com/twilio.com",
+    "/compare/vercel.com/github.com",
+  ];
+  const externalFetcher = buildMockFetcher({
+    "https://strong.example.com/": { contentType: "text/html", body: RICH_SSR_HTML_NO_CANONICAL },
+  });
+  const load = (path: string, method = "GET") =>
+    invokeWorker(new Request(origin + path, { method }), { externalFetcher });
+
+  it("compares actual audit scores in either order, including fixes and share controls", async () => {
+    const score = async (domain: string) => {
+      const result = await auditDomain(domain, { fetcher: externalFetcher });
+      if (!result.ok) throw new Error(result.error);
+      return result.report.totalScore;
+    };
+    const delta = await score("strong.example.com") - await score("weak.example.com");
+    expect(delta).toBeGreaterThan(0);
+    for (const pair of ["strong.example.com/weak.example.com", "weak.example.com/strong.example.com"]) {
+      const html = await (await load("/compare/" + pair)).text();
+      expect(html).toContain(`strong.example.com leads by ${delta} points`);
+      expect(html).toContain(">Winner</span>");
+      expect(html.match(/data-rule="AR-\d+"/g)).toHaveLength(25);
+      expect(html).toContain("How to close the gap");
+      expect(html).toContain('data-ops-upgrade="compare-page"');
+      expect(html).toContain(`/badge/strong.example.com.svg)](${origin}/compare/${pair})`);
+      expect(html).toContain('data-copy-target="share-url"');
+    }
+  });
+
+  it("shows ties without assigning a winner and rejects invalid comparisons", async () => {
+    const html = await (await load("/compare/one.example.com/two.example.com")).text();
+    expect(html).toContain("Tie · 0 points apart");
+    expect(html).not.toContain(">Winner</span>");
+    for (const pair of ["example.com/127.0.0.1", "localhost/example.com", "example.com/EXAMPLE.com", "example.com"]) {
+      expect((await load("/compare/" + pair)).status).toBe(400);
+    }
+  });
+
+  it("offers bulk audits, REST, MCP and Pro on the agency page", async () => {
+    const html = await (await load("/b2b-agency-api")).text();
+    for (const term of ["Run bulk audit", "20–200", "/api/v1/audit", "/api/v1/compile", origin + "/mcp", "/mcp/:domain", "llms.txt", "$99/mo"]) {
+      expect(html).toContain(term);
+    }
+  });
+
+  it("links every curated comparison from the leaderboard and publishes discovery URLs", async () => {
+    const board = await (await load("/leaderboard")).text();
+    for (const path of pairs) expect(board).toContain(`href="${path}"`);
+    for (const file of ["/sitemap.xml", "/llms.txt"]) {
+      const body = await (await load(file)).text();
+      for (const path of [...pairs, "/b2b-agency-api"]) expect(body).toContain(origin + path);
+    }
+  });
+
+  it.each([...pairs, "/b2b-agency-api", "/sitemap.xml", "/llms.txt"])("serves GET and matching HEAD for %s", async path => {
+    const get = await load(path);
+    const head = await load(path, "HEAD");
+    expect(get.status).toBe(200);
+    expect(head.status).toBe(200);
+    expect([...head.headers]).toEqual([...get.headers]);
+    expect(head.body).toBeNull();
+  });
+});

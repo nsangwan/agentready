@@ -9,6 +9,9 @@ import type {
 } from "./types";
 import {
   diagnostics,
+  comparisons,
+  renderComparisonPage,
+  renderAgencyPage,
   renderAuditScorecardPage,
   renderDocsPage,
   renderDynamicBadgeSvg,
@@ -215,6 +218,8 @@ function buildOwnLlmsTxt(appOrigin: string): string {
     ...diagnostics.map(d => `- [${d.title}](${appOrigin}${d.path}): ${d.description}`),
     `- [AgentReady Audit Workbench](${appOrigin}/): Run instant 25-rule domain audits and compile self-verified /llms.txt and /.well-known/mcp.json artifacts.`,
     `- [Public B2B Agent-Readiness Benchmark](${appOrigin}/leaderboard): Live leaderboard comparing verified scores across SaaS and infrastructure domains.`,
+    `- [Bulk audits for agencies and DevRel](${appOrigin}/b2b-agency-api): REST and MCP workflows for 20–200 domains.`,
+    ...comparisons.map(({ label, path }) => `- [${label}](${appOrigin}${path}): Compare all 25 readiness rules.`),
     `- [AgentReady Pro Pricing](${appOrigin}/pricing): Free public verifier tier and $99/mo Pro continuous compilation and hosted MCP tier.`,
     "",
     "## Machine APIs & MCP Discovery",
@@ -308,7 +313,7 @@ function buildOwnOpenApi(appOrigin: string): Record<string, unknown> {
 }
 
 function buildSitemapXml(appOrigin: string, entries: LeaderboardEntry[]): string {
-  const staticPaths = ["/", "/leaderboard", "/docs", "/pricing", "/privacy", "/terms", ...diagnostics.map(d => d.path)];
+  const staticPaths = ["/", "/leaderboard", "/docs", "/pricing", "/privacy", "/terms", "/b2b-agency-api", ...comparisons.map(c => c.path), ...diagnostics.map(d => d.path)];
   const urls = [
     ...staticPaths.map((p) => `${appOrigin}${p}`),
     ...entries.map((e) => `${appOrigin}/audit/${encodeURIComponent(e.domain)}`),
@@ -891,6 +896,12 @@ async function routeRequest(
   const probeFetcherFor = (rawDom: string) =>
     resolveProbeFetcher(rawDom, appOrigin, env, ctx, overrides?.externalFetcher);
 
+  async function loadReport(domain: string) {
+    const state = await env.AGENT_DO.getByName(domain).getDomainState(domain, currentPeriodYm());
+    if (state.ok && state.data.report) return { ok: true as const, report: state.data.report };
+    return executeAndPersistAudit(domain, env, probeFetcherFor(domain));
+  }
+
   if (method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
@@ -1397,17 +1408,8 @@ async function routeRequest(
         });
       }
 
-      const domainStub = env.AGENT_DO.getByName(validated.domain);
-      const state = await domainStub.getDomainState(validated.domain, currentPeriodYm());
-      let report = state.ok ? state.data.report : null;
-
-      if (!report) {
-        const audited = await executeAndPersistAudit(validated.domain, env, probeFetcherFor(validated.domain));
-        if (audited.ok) {
-          report = audited.report;
-        }
-      }
-
+      const result = await loadReport(validated.domain);
+      const report = result.ok ? result.report : null;
       const svg = renderDynamicBadgeSvg(
         validated.domain,
         report ? report.totalScore : null,
@@ -1424,6 +1426,31 @@ async function routeRequest(
     }
 
     // 6. HTML Web UI Pages
+    if (method === "GET" && path === "/b2b-agency-api") {
+      return htmlResponse(renderAgencyPage({ appOrigin, polarCheckoutUrl }));
+    }
+
+    if (method === "GET" && path.startsWith("/compare/")) {
+      const pair = /^\/compare\/([^/]+)\/([^/]+)\/?$/.exec(path);
+      const left = normalizeAndValidateDomain(pair?.[1] ?? "");
+      const right = normalizeAndValidateDomain(pair?.[2] ?? "");
+      if (!pair || !left.ok || !right.ok || left.domain === right.domain ||
+          pair.slice(1).some(host => /[%@:#\\]/.test(host))) {
+        return htmlResponse(renderLayout({
+          title: "Invalid comparison — AgentReady",
+          description: "Choose two distinct public domains.",
+          canonicalUrl: appOrigin + "/leaderboard",
+          currentPath: "/leaderboard",
+          polarCheckoutUrl,
+          bodyHtml: '<section class="card"><h1>Choose two different public domains</h1><a href="/leaderboard">Browse comparisons</a></section>',
+        }), 400);
+      }
+      const [a, b] = await Promise.all([loadReport(left.domain), loadReport(right.domain)]);
+      if (!a.ok) return jsonResponse(a, a.status);
+      if (!b.ok) return jsonResponse(b, b.status);
+      return htmlResponse(renderComparisonPage({ appOrigin, polarCheckoutUrl, a: a.report, b: b.report }));
+    }
+
     const diagnostic = diagnostics.find(d => d.path === path);
     if (method === "GET" && (path === "/" || diagnostic)) {
       const lbStub = env.AGENT_DO.getByName("__leaderboard__");
