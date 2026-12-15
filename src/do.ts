@@ -506,6 +506,7 @@ export class AgentReadyDO extends DurableObject<Env> {
     const rows = this.ctx.storage.sql
       .exec<LeaderboardRow>(
         `SELECT * FROM leaderboard
+         WHERE lower(domain) <> 'preps.in' AND domain NOT LIKE '%.preps.in'
          ORDER BY total_score DESC, COALESCE(compiled_after_score, 0) DESC, domain ASC
          LIMIT ?`,
         capped,

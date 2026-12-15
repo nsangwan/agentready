@@ -1131,6 +1131,36 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     expect(await robots.text()).toContain("Sitemap: https://agentready.pistacks.com/sitemap.xml");
   });
 
+  it("excludes legacy preps.in audits from the sitemap and public leaderboards", async () => {
+    const board = env.AGENT_DO.getByName("__leaderboard__");
+    const legacy = ["preps.in", "clearinvoice.preps.in"];
+    const valid = ["cloudflare.com", "agentready.pistacks.com", "notpreps.in"];
+    for (const domain of [...legacy, ...valid]) {
+      const result = await board.upsertLeaderboardEntry({
+        domain, totalScore: 100, grade: "A", crawlerScore: 20, ssrScore: 20,
+        llmsTxtScore: 20, structuredScore: 20, mcpScore: 20,
+        hasCompiledBridge: false, compiledAfterScore: null, auditedAt: new Date().toISOString(),
+      });
+      expect(result.ok).toBe(true);
+    }
+
+    const origin = "https://agentready.pistacks.com";
+    const xml = await (await SELF.fetch(origin + "/sitemap.xml")).text();
+    for (const domain of valid) expect(xml).toContain(`<loc>${origin}/audit/${domain}</loc>`);
+    for (const domain of legacy) expect(xml).not.toContain(`/audit/${domain}</loc>`);
+
+    const api = await SELF.fetch(origin + "/api/v1/leaderboard");
+    const { entries } = await api.json<{ entries: { domain: string }[] }>();
+    const domains = entries.map(entry => entry.domain);
+    expect(domains).toEqual(expect.arrayContaining(valid));
+    for (const domain of legacy) expect(domains).not.toContain(domain);
+    for (const path of ["/leaderboard", "/"]) {
+      const html = await (await SELF.fetch(origin + path)).text();
+      expect(html).toContain("/audit/cloudflare.com");
+      for (const domain of legacy) expect(html).not.toContain(`/audit/${domain}`);
+    }
+  });
+
   it("serves dynamic /sitemap.xml including audited domains and serves IndexNow /<32-hex-key>.txt", async () => {
     const sm = await SELF.fetch("https://agentready.pistacks.com/sitemap.xml");
     expect(sm.status).toBe(200);

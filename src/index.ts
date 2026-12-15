@@ -313,6 +313,12 @@ function buildOwnOpenApi(appOrigin: string): Record<string, unknown> {
   };
 }
 
+async function publicLeaderboard(env: WorkerEnv, limit: number): Promise<LeaderboardEntry[]> {
+  const board = env.AGENT_DO.getByName("__leaderboard__");
+  const result = await board.listLeaderboard(limit);
+  return result.ok ? result.data : [];
+}
+
 function buildSitemapXml(appOrigin: string, entries: LeaderboardEntry[]): string {
   const staticPaths = ["/", "/leaderboard", "/docs", "/pricing", "/privacy", "/terms", "/b2b-agency-api", ...comparisons.map(c => c.path), ...diagnostics.map(d => d.path)];
   const urls = [
@@ -1014,9 +1020,7 @@ async function routeRequest(
     }
 
     if (method === "GET" && path === "/sitemap.xml") {
-      const lbStub = env.AGENT_DO.getByName("__leaderboard__");
-      const lbRes = await lbStub.listLeaderboard(100);
-      const entries = lbRes.ok ? lbRes.data : [];
+      const entries = await publicLeaderboard(env, 100);
       return new Response(buildSitemapXml(appOrigin, entries), {
         status: 200,
         headers: {
@@ -1328,9 +1332,8 @@ async function routeRequest(
     }
 
     if (method === "GET" && path === "/api/v1/leaderboard") {
-      const lbStub = env.AGENT_DO.getByName("__leaderboard__");
-      const lbRes = await lbStub.listLeaderboard(50);
-      return jsonResponse({ ok: true, entries: lbRes.ok ? lbRes.data : [] }, 200);
+      const entries = await publicLeaderboard(env, 50);
+      return jsonResponse({ ok: true, entries }, 200);
     }
 
     if (method === "POST" && path === "/api/webhooks/polar") {
@@ -1518,26 +1521,24 @@ async function routeRequest(
 
     const diagnostic = diagnostics.find(d => d.path === path);
     if (method === "GET" && (path === "/" || diagnostic)) {
-      const lbStub = env.AGENT_DO.getByName("__leaderboard__");
-      const lbRes = await lbStub.listLeaderboard(10);
+      const entries = await publicLeaderboard(env, 10);
       return htmlResponse(
         renderHomePage({
           diagnostic,
           appOrigin,
           polarCheckoutUrl,
-          leaderboard: lbRes.ok ? lbRes.data : [],
+          leaderboard: entries,
         }),
       );
     }
 
     if (method === "GET" && path === "/leaderboard") {
-      const lbStub = env.AGENT_DO.getByName("__leaderboard__");
-      const lbRes = await lbStub.listLeaderboard(50);
+      const entries = await publicLeaderboard(env, 50);
       return htmlResponse(
         renderLeaderboardPage({
           appOrigin,
           polarCheckoutUrl,
-          entries: lbRes.ok ? lbRes.data : [],
+          entries,
         }),
       );
     }
