@@ -9,7 +9,7 @@ import registry from "../server.json";
 import { compileAndVerifyBundle } from "../src/compiler";
 import { handleWorkerRequest } from "../src/index";
 import { buildSentryEnvelope, parseSentryDsn } from "../src/sentry";
-import type { ResourceMap } from "../src/types";
+import type { McpToolDef, ResourceMap } from "../src/types";
 import {
   AUDIT_PATHS,
   auditDomain,
@@ -21,7 +21,13 @@ import {
 
 describe("Domain migration", () => {
   it("publishes the canonical MCP Registry entry", () => {
-    expect(registry.version).toBe("1.0.1");
+    expect(registry.version).toBe("1.0.2");
+    expect(registry.repository.id).toBe("1494907802");
+    expect(registry.icons).toContainEqual({
+      src: "https://agentready.pistacks.com/logo.png",
+      mimeType: "image/png",
+      sizes: ["512x512"],
+    });
     expect(registry.description.length).toBeLessThanOrEqual(100);
     expect(registry.websiteUrl).toBe("https://agentready.pistacks.com");
     expect(registry.remotes[0].url).toBe("https://agentready.pistacks.com/mcp");
@@ -36,6 +42,23 @@ describe("Domain migration", () => {
     }
   });
 });
+
+function expectToolMetadata(tools: McpToolDef[], openWorldHint: boolean) {
+  for (const tool of tools) {
+    const readOnly = tool.name !== "compile_verified_llms_txt";
+    expect(tool.title).toMatch(/\S/);
+    expect(tool.annotations).toEqual({
+      title: tool.title,
+      readOnlyHint: readOnly,
+      destructiveHint: false,
+      idempotentHint: readOnly,
+      openWorldHint,
+    });
+    for (const [name, property] of Object.entries(tool.inputSchema.properties)) {
+      expect(property.description, `${tool.name}.${name}`).toMatch(/\S/);
+    }
+  }
+}
 
 function buildMockFetcher(routes: Record<string, { status?: number; contentType?: string; cors?: string; location?: string; body?: string }>): typeof fetch {
   return (async (input: RequestInfo | URL) => {
@@ -718,7 +741,8 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
     });
-    const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    const listJson = (await listRes.json()) as { result: { tools: McpToolDef[] } };
+    expectToolMetadata(listJson.result.tools, true);
     expect(listJson.result.tools.map((t) => t.name)).toEqual([
       "audit_domain_agent_readiness",
       "compile_verified_llms_txt",
@@ -802,7 +826,8 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
       }),
       { externalFetcher: mcpMockFetch },
     );
-    const listBody = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    const listBody = (await listRes.json()) as { result: { tools: McpToolDef[] } };
+    expectToolMetadata(listBody.result.tools, false);
     expect(listBody.result.tools.map((t) => t.name)).toContain("get_domain_overview");
     expect(listBody.result.tools.map((t) => t.name)).toContain("search_domain_knowledge");
     expect(listBody.result.tools.map((t) => t.name)).toContain("list_openapi_operations");
@@ -1120,6 +1145,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     expect(mcp.headers.get("access-control-allow-origin")).toBe("*");
     const mcpJson = (await mcp.json()) as { name: string; remotes: Array<{ type: string; url: string }> };
     expect(mcpJson).toMatchObject({ contact: { email: "hello@pistacks.com" } });
+    expect(mcpJson).toMatchObject({ icons: registry.icons });
     expect(mcpJson.name).toBe("io.github.nsangwan/agentready");
     expect(mcpJson.remotes[0]).toEqual({
       type: "streamable-http",

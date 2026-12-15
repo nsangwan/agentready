@@ -83,6 +83,14 @@ export type AuditReport = {
 };
 
 export type McpToolDef = {
+  title?: string;
+  annotations?: {
+    title?: string;
+    readOnlyHint: boolean;
+    destructiveHint: boolean;
+    idempotentHint: boolean;
+    openWorldHint: boolean;
+  };
   name: string;
   description: string;
   inputSchema: {

@@ -142,17 +142,31 @@ export function buildKnowledgeCatalog(
   return entries;
 }
 
+function bridgeToolMetadata(title: string) {
+  return {
+    title,
+    annotations: {
+      title,
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  };
+}
+
 export function buildHostedMcpTools(report: AuditReport): McpToolDef[] {
   const tools: McpToolDef[] = [
     {
       name: "get_domain_overview",
+      ...bridgeToolMetadata("Get domain overview"),
       description: `Retrieve verified entity summary, primary capabilities, canonical URLs, and 25-rule Agent-Readiness posture for ${report.domain}.`,
       inputSchema: {
         type: "object",
         properties: {
           includeRules: {
             type: "boolean",
-            description: "Include the 25-rule Agent-Readiness pillar breakdown in the overview response.",
+            description: "Set to true to include results for all 25 audit rules, or false (default) for the overview only.",
             default: false,
           },
         },
@@ -160,6 +174,7 @@ export function buildHostedMcpTools(report: AuditReport): McpToolDef[] {
     },
     {
       name: "search_domain_knowledge",
+      ...bridgeToolMetadata("Search domain knowledge"),
       description: `Search indexed pages, section headings, documentation routes, and OpenAPI capabilities discovered on ${report.domain}.`,
       inputSchema: {
         type: "object",
@@ -170,7 +185,7 @@ export function buildHostedMcpTools(report: AuditReport): McpToolDef[] {
           },
           limit: {
             type: "number",
-            description: "Maximum number of ranked citations to return (1 to 10).",
+            description: "Maximum number of ranked citations to return. Use an integer from 1 to 10, for example 3. Defaults to 5.",
             default: 5,
           },
         },
@@ -182,13 +197,14 @@ export function buildHostedMcpTools(report: AuditReport): McpToolDef[] {
   if (report.signals.openApiOperations.length > 0) {
     tools.push({
       name: "list_openapi_operations",
+      ...bridgeToolMetadata("List OpenAPI operations"),
       description: `List machine-callable REST API paths and HTTP methods discovered from ${report.domain}/openapi.json.`,
       inputSchema: {
         type: "object",
         properties: {
           method: {
             type: "string",
-            description: "Optional HTTP method filter (GET, POST, PUT, PATCH, DELETE).",
+            description: "Filter operations by HTTP method, for example GET or POST. Omit to list all methods.",
           },
         },
       },

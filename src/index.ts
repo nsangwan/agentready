@@ -1,5 +1,5 @@
 import registry from "../server.json";
-import { compileAndVerifyBundle, searchBundleKnowledge } from "./compiler";
+import { buildHostedMcpTools, compileAndVerifyBundle, searchBundleKnowledge } from "./compiler";
 import { AgentReadyDO } from "./do";
 import { captureSentryInBackground } from "./sentry";
 import type {
@@ -144,6 +144,14 @@ function reportToLeaderboardEntry(
 const GLOBAL_MCP_TOOLS: McpToolDef[] = [
   {
     name: "audit_domain_agent_readiness",
+    title: "Audit domain agent readiness",
+    annotations: {
+      title: "Audit domain agent readiness",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
     description:
       "Execute a deterministic 25-rule Agent-Readiness audit on any public HTTPS domain across AI crawler permissions, SSR content signal, llms.txt syntax, JSON-LD entities, and MCP discovery.",
     inputSchema: {
@@ -151,7 +159,7 @@ const GLOBAL_MCP_TOOLS: McpToolDef[] = [
       properties: {
         domain: {
           type: "string",
-          description: "Public domain name or URL to audit (for example: cloudflare.com or stripe.com).",
+          description: "Public hostname or HTTPS URL to audit, for example example.com or https://example.com.",
         },
       },
       required: ["domain"],
@@ -159,6 +167,14 @@ const GLOBAL_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: "compile_verified_llms_txt",
+    title: "Compile verified llms.txt and MCP manifest",
+    annotations: {
+      title: "Compile verified llms.txt and MCP manifest",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     description:
       "Synthesize a spec-compliant /llms.txt and /.well-known/mcp.json + hosted Streamable HTTP MCP bridge for a public domain, dry-run all 25 verifier rules, and return the Before -> After score diff.",
     inputSchema: {
@@ -166,11 +182,11 @@ const GLOBAL_MCP_TOOLS: McpToolDef[] = [
       properties: {
         domain: {
           type: "string",
-          description: "Public domain name to audit and compile.",
+          description: "Public hostname or HTTPS URL to compile into llms.txt and an MCP manifest, for example example.com or https://example.com.",
         },
         licenseKey: {
           type: "string",
-          description: "Optional AGRD Pro license key for higher monthly compilation quotas.",
+          description: "Optional Pro license key for higher monthly compilation quotas. Use the full AGRD- prefixed string, for example AGRD-EXAMPLE-1234.",
         },
       },
       required: ["domain"],
@@ -241,6 +257,7 @@ function buildOwnLlmsTxt(appOrigin: string): string {
 function buildOwnMcpManifest(appOrigin: string): Record<string, unknown> {
   return {
     schemaVersion: "2025-11-25",
+    icons: registry.icons,
     name: "io.github.nsangwan/agentready",
     title: "AgentReady — 25-Rule Agent-Readiness Verifier & llms.txt Compiler",
     description:
@@ -829,7 +846,8 @@ async function handleDomainMcpMessage(
     return {
       jsonrpc: "2.0",
       id,
-      result: { tools: bundle.tools },
+      // Saved bundles may predate the current tool schemas.
+      result: { tools: buildHostedMcpTools(report) },
     };
   }
 

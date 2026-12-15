@@ -3,7 +3,7 @@
   "name": "io.github.nsangwan/agentready",
   "title": "AgentReady",
   "description": "25-rule Agent-Readiness domain auditor, verified llms.txt compiler & hosted MCP bridge.",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "websiteUrl": "https://agentready.pistacks.com",
   "icons": [
     {
@@ -14,7 +14,8 @@
   ],
   "repository": {
     "url": "https://github.com/nsangwan/agentready",
-    "source": "github"
+    "source": "github",
+    "id": "1494907802"
   },
   "remotes": [
     {
