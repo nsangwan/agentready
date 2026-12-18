@@ -1,5 +1,11 @@
 import registry from "../server.json";
 import { buildHostedMcpTools, compileAndVerifyBundle, searchBundleKnowledge } from "./compiler";
+import {
+  handleConfigRequest,
+  handleIntentRequest,
+  handleLeadRequest,
+  validatePolarCheckoutUrl,
+} from "./conversion";
 import { AgentReadyDO } from "./do";
 import { captureSentryInBackground } from "./sentry";
 import type {
@@ -30,6 +36,9 @@ export { AgentReadyDO };
 type WorkerEnv = Env & {
   POLAR_WEBHOOK_SECRET?: string;
   SENTRY_DSN?: string;
+  INTAKE_EMAIL?: SendEmail;
+  INTAKE_LIMIT?: RateLimit;
+  INTENT_LIMIT?: RateLimit;
 };
 
 type FetcherOverride = {
@@ -88,7 +97,7 @@ type TelemetryEvent = {
   route: string;
   context: Record<string, string | number>;
 } & (
-  | { kind: "funnel"; stage: "mcp_call" | "sample_run" | "real_run" | "upgrade_click" | "checkout_paid" }
+  | { kind: "funnel"; stage: "mcp_call" | "sample_run" | "real_run" | "upgrade_click" | "lead_intent" | "checkout_paid" }
   | { kind: "friction"; category: "verifier_fail" | "billing"; rule: string; message: string }
   | { kind: "error"; errorName: string; message: string; stack: string }
 );
@@ -970,7 +979,7 @@ async function routeRequest(
   const path = url.pathname;
   const method = request.method.toUpperCase();
   const appOrigin = (env.APP_ORIGIN || `${url.protocol}//${url.host}`).replace(/\/$/, "");
-  const polarCheckoutUrl = env.POLAR_CHECKOUT_URL;
+  const polarCheckoutUrl = validatePolarCheckoutUrl(env.POLAR_CHECKOUT_URL) ?? `${appOrigin}/pricing#upgrade-pro`;
   const probeFetcherFor = (rawDom: string) =>
     resolveProbeFetcher(rawDom, appOrigin, env, ctx, overrides?.externalFetcher);
 
@@ -1203,6 +1212,28 @@ async function routeRequest(
     }
 
     // 4. REST API Routes
+    if (path === "/api/v1/config") {
+      return handleConfigRequest(request, env, CORS_HEADERS);
+    }
+
+    if (path === "/api/v1/intent") {
+      return await handleIntentRequest(
+        request,
+        env,
+        (event) => emitTelemetry(ctx, event, fetcher),
+        CORS_HEADERS,
+      );
+    }
+
+    if (path === "/api/v1/lead") {
+      return await handleLeadRequest(
+        request,
+        env,
+        (event) => emitTelemetry(ctx, event, fetcher),
+        CORS_HEADERS,
+      );
+    }
+
     if (method === "POST" && path === "/api/v1/telemetry") {
       let bodyObj: Record<string, unknown> = {};
       try {

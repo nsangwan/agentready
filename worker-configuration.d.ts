@@ -10,6 +10,9 @@ interface __BaseEnv_Env {
 	INDEXNOW_KEY: "8f3c4a2e91b04d7e6a5c1f8b3e9204d1";
 	SENTRY_DSN: "https://4d507a785e0b3d56997b3a55ff20cbc6@o4511750465650688.ingest.de.sentry.io/4512593906892880";
 	AGENT_DO: DurableObjectNamespace<import("./src/index").AgentReadyDO>;
+	INTAKE_EMAIL?: SendEmail;
+	INTAKE_LIMIT?: RateLimit;
+	INTENT_LIMIT?: RateLimit;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {

@@ -1,3 +1,4 @@
+import { BILLING_CURRENCIES } from "./conversion";
 import type {
   AuditReport,
   CompiledBundle,
@@ -112,6 +113,23 @@ pre{background:#161614;color:#F7F6F0;padding:1rem;border-radius:8px;overflow:aut
 .ftr a{color:var(--ink-2);text-decoration:none;padding:.3rem .4rem}
 .ftr a:hover{text-decoration:underline}
 .err-box{padding:.85rem 1rem;border-radius:8px;background:var(--fail-bg);color:var(--fail);font-weight:600;margin-top:.75rem}
+[hidden]{display:none !important}
+.checkout-banner{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding:1rem 1.25rem;margin-bottom:1.25rem;border-radius:12px;background:var(--pass-bg);border:1px solid var(--pass);color:var(--ink)}
+.checkout-banner strong{color:var(--pass)}
+.pro-actions{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin-top:.85rem}
+dialog.wise-dialog{width:min(520px,calc(100vw - 2rem));max-width:100%;border:1px solid var(--ink);border-radius:16px;padding:1.5rem;background:var(--surface);color:var(--ink);box-shadow:0 20px 50px rgba(17,17,16,.2)}
+dialog.wise-dialog::backdrop{background:rgba(17,17,16,.45)}
+.wise-hdr{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem;margin-bottom:.75rem}
+.wise-form{display:grid;gap:.85rem;margin-top:1rem}
+.wise-row{display:grid;grid-template-columns:1fr 1fr;gap:.75rem}
+.wise-field{display:grid;gap:.3rem}
+.wise-field label{font-size:.88rem;font-weight:600;color:var(--ink)}
+.wise-field input,.wise-field select,.wise-field textarea{width:100%;min-height:42px;padding:.5rem .75rem;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:inherit;font-size:.94rem}
+.wise-field textarea{min-height:84px;resize:vertical}
+.wise-hp{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}
+.wise-status{font-size:.9rem;font-weight:600;margin-top:.25rem}
+.wise-status a{color:inherit;text-decoration:underline}
+@media(max-width:600px){.wise-row{grid-template-columns:1fr}}
 `;
 
 export type LayoutOptions = {
@@ -191,11 +209,18 @@ export function renderLayout(opts: LayoutOptions): string {
         ${navLink("/b2b-agency-api", "Agencies")}
         ${navLink("/docs", "MCP & API Docs")}
         ${navLink("/pricing", "Pricing")}
-        <a class="btn btn-sig" href="${escapeHtml(opts.polarCheckoutUrl)}" data-upgrade-cta="header">Upgrade to Pro — $99/mo</a>
+        <a class="btn btn-sig" href="${escapeHtml(opts.polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="header">Upgrade to Pro — $99/mo</a>
       </nav>
     </div>
   </header>
   <main class="wrap">
+    <section id="checkout-success-banner" class="checkout-banner" role="status" aria-live="polite" hidden>
+      <div>
+        <strong>AgentReady Pro payment received</strong>
+        <p style="margin:.35rem 0 0;color:var(--ink-2)">Check your Polar receipt email for your <code>AGRD-</code> license key, then activate it below to unlock 500 monthly compilations, 2M Workers AI tokens, and hosted <code>/mcp/:domain</code> bridges.</p>
+      </div>
+      <button type="button" id="checkout-success-dismiss" class="btn btn-sec">Dismiss</button>
+    </section>
     ${opts.bodyHtml}
     <details class="card" id="activation">
       <summary>Activate Polar License Key</summary>
@@ -207,6 +232,55 @@ export function renderLayout(opts: LayoutOptions): string {
       <div role="status"></div>
     </details>
   </main>
+  <dialog id="wise-invoice-dialog" class="wise-dialog" aria-labelledby="wise-dialog-title">
+    <div class="wise-hdr">
+      <div>
+        <h2 id="wise-dialog-title" style="margin:0;font-size:1.25rem">Request a Wise B2B invoice</h2>
+        <p style="margin:.35rem 0 0;color:var(--ink-2);font-size:.92rem">Pay by local bank transfer in USD, EUR, GBP, or CAD. We send a PDF invoice within 1 business day and activate your <code>AGRD-</code> license key on settlement.</p>
+      </div>
+      <button type="button" class="btn btn-sec" id="wise-dialog-close" aria-label="Close invoice request dialog">&times;</button>
+    </div>
+    <form id="wise-invoice-form" class="wise-form">
+      <div class="wise-field">
+        <label for="wise-email">Work email</label>
+        <input id="wise-email" name="email" type="email" required maxlength="254" autocomplete="email" placeholder="finance@company.com">
+      </div>
+      <div class="wise-field">
+        <label for="wise-company">Company or team name</label>
+        <input id="wise-company" name="company" type="text" required maxlength="120" autocomplete="organization" placeholder="Acme Cloud Inc.">
+      </div>
+      <div class="wise-row">
+        <div class="wise-field">
+          <label for="wise-plan">Plan</label>
+          <select id="wise-plan" name="plan">
+            <option value="pro">AgentReady Pro ($99/mo)</option>
+            <option value="agency">AgentReady Agency (20–200 domains)</option>
+            <option value="team">AgentReady Team ($249/mo)</option>
+            <option value="enterprise">AgentReady Enterprise (custom)</option>
+          </select>
+        </div>
+        <div class="wise-field">
+          <label for="wise-currency">Billing currency</label>
+          <select id="wise-currency" name="currency">
+            ${BILLING_CURRENCIES.map((ccy) => `<option value="${ccy}">${ccy}</option>`).join("")}
+          </select>
+        </div>
+      </div>
+      <div class="wise-field">
+        <label for="wise-notes">Domains or billing notes (optional)</label>
+        <textarea id="wise-notes" name="notes" maxlength="1000" placeholder="Domains to cover, PO number, or annual billing request"></textarea>
+      </div>
+      <div class="wise-hp" aria-hidden="true">
+        <label for="wise-website">Website</label>
+        <input id="wise-website" name="website" type="text" tabindex="-1" autocomplete="off">
+      </div>
+      <div class="pro-actions" style="margin-top:.25rem">
+        <button type="submit" id="wise-submit-btn" class="btn btn-sig">Send Wise invoice request</button>
+        <button type="button" id="wise-cancel-btn" class="btn btn-sec">Cancel</button>
+      </div>
+      <div id="wise-invoice-status" class="wise-status" role="status" aria-live="polite"></div>
+    </form>
+  </dialog>
   <footer class="ftr">
     <div class="wrap ftr-in">
       <div>AgentReady verifies 25 deterministic crawler, SSR, llms.txt, JSON-LD, and Streamable HTTP MCP rules for B2B domains.</div>
@@ -224,15 +298,32 @@ export function renderLayout(opts: LayoutOptions): string {
   </footer>
   <script>
     (function() {
+      const banner = document.getElementById("checkout-success-banner");
+      const dismissBtn = document.getElementById("checkout-success-dismiss");
       const panel = document.getElementById("activation");
       const form = document.getElementById("activate-license");
       const input = form.querySelector("input");
       const button = form.querySelector("button");
       const status = panel.querySelector("[role=status]");
       if (new URLSearchParams(location.search).get("checkout") === "success") {
-        panel.parentNode.prepend(panel);
+        if (banner) banner.hidden = false;
+        if (banner && banner.parentNode) {
+          banner.parentNode.insertBefore(panel, banner.nextSibling);
+        } else {
+          panel.parentNode.prepend(panel);
+        }
         panel.open = true;
         input.focus({ preventScroll: true });
+      }
+      if (dismissBtn && banner) {
+        dismissBtn.addEventListener("click", function() {
+          banner.hidden = true;
+          try {
+            const url = new URL(location.href);
+            url.searchParams.delete("checkout");
+            history.replaceState(null, "", url.pathname + url.search + url.hash);
+          } catch {}
+        });
       }
       form.addEventListener("submit", async function(event) {
         event.preventDefault();
@@ -260,26 +351,190 @@ export function renderLayout(opts: LayoutOptions): string {
           button.disabled = false;
         }
       });
-    })();
-    document.addEventListener("click", function(ev) {
-      var up = ev.target && ev.target.closest ? ev.target.closest("[data-upgrade-cta]") : null;
-      if (up && navigator.sendBeacon) {
-        var src = up.getAttribute("data-upgrade-cta") || "ui";
-        navigator.sendBeacon("/api/v1/telemetry", JSON.stringify({ event: "upgrade_click", source: src }));
+
+      const wiseDialog = document.getElementById("wise-invoice-dialog");
+      const wiseForm = document.getElementById("wise-invoice-form");
+      const wiseStatus = document.getElementById("wise-invoice-status");
+      const wiseSubmit = document.getElementById("wise-submit-btn");
+      const wiseClose = document.getElementById("wise-dialog-close");
+      const wiseCancel = document.getElementById("wise-cancel-btn");
+      const wisePlan = document.getElementById("wise-plan");
+      const wiseNotes = document.getElementById("wise-notes");
+      const wiseEmail = document.getElementById("wise-email");
+
+      function openWiseModal(trigger) {
+        if (!wiseDialog) return;
+        const planAttr = trigger && trigger.getAttribute ? trigger.getAttribute("data-wise-plan") : "";
+        const domainAttr = trigger && trigger.getAttribute ? trigger.getAttribute("data-wise-domain") : "";
+        if (wisePlan && planAttr) wisePlan.value = planAttr;
+        if (wiseNotes && domainAttr && !wiseNotes.value.trim()) {
+          wiseNotes.value = "Domain: " + domainAttr;
+        }
+        if (wiseStatus) {
+          wiseStatus.textContent = "";
+          wiseStatus.style.color = "";
+        }
+        if (typeof wiseDialog.showModal === "function") {
+          if (!wiseDialog.open) wiseDialog.showModal();
+        } else {
+          wiseDialog.setAttribute("open", "");
+        }
+        if (wiseEmail) wiseEmail.focus();
       }
-      var cp = ev.target && ev.target.closest ? ev.target.closest("[data-copy-target]") : null;
-      if (cp) {
-        var id = cp.getAttribute("data-copy-target");
-        var el = id ? document.getElementById(id) : null;
-        if (el && navigator.clipboard) {
-          navigator.clipboard.writeText(el.textContent || "").then(function() {
-            var prev = cp.textContent;
-            cp.textContent = "Copied to clipboard";
-            setTimeout(function() { cp.textContent = prev; }, 1600);
-          });
+      function closeWiseModal() {
+        if (!wiseDialog) return;
+        if (typeof wiseDialog.close === "function" && wiseDialog.open) wiseDialog.close();
+        else wiseDialog.removeAttribute("open");
+      }
+      if (wiseClose) wiseClose.addEventListener("click", closeWiseModal);
+      if (wiseCancel) wiseCancel.addEventListener("click", closeWiseModal);
+      if (wiseDialog) {
+        wiseDialog.addEventListener("click", function(ev) {
+          if (ev.target === wiseDialog) closeWiseModal();
+        });
+      }
+      if (wiseForm) {
+        wiseForm.addEventListener("submit", async function(ev) {
+          ev.preventDefault();
+          if (wiseSubmit) wiseSubmit.disabled = true;
+          if (wiseStatus) {
+            wiseStatus.style.color = "var(--ink-2)";
+            wiseStatus.textContent = "Sending Wise invoice request…";
+          }
+          const fd = new FormData(wiseForm);
+          const payload = {
+            email: String(fd.get("email") || "").trim(),
+            company: String(fd.get("company") || "").trim(),
+            plan: String(fd.get("plan") || "pro").trim(),
+            currency: String(fd.get("currency") || "USD").trim(),
+            notes: String(fd.get("notes") || "").trim(),
+            website: String(fd.get("website") || "").trim(),
+          };
+          try {
+            const res = await fetch("/api/v1/lead", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+            const data = await res.json();
+            if (res.ok && data.ok) {
+              if (wiseStatus) {
+                wiseStatus.style.color = "var(--pass)";
+                wiseStatus.textContent = data.nextSteps || "Invoice request sent.";
+              }
+              wiseForm.reset();
+            } else {
+              if (wiseStatus) {
+                wiseStatus.style.color = "var(--fail)";
+                wiseStatus.textContent = data.error || "Could not submit your invoice request.";
+                if (data.mailtoHref) {
+                  wiseStatus.appendChild(document.createTextNode(" "));
+                  const a = document.createElement("a");
+                  a.href = data.mailtoHref;
+                  a.textContent = "Open prepared email";
+                  wiseStatus.appendChild(a);
+                }
+              }
+            }
+          } catch {
+            if (wiseStatus) {
+              wiseStatus.style.color = "var(--fail)";
+              wiseStatus.textContent = "Network error. Please try again or email nitin@pistacks.com.";
+            }
+          } finally {
+            if (wiseSubmit) wiseSubmit.disabled = false;
+          }
+        });
+      }
+
+      function hydratePolarLinks(root, proUrl) {
+        if (!root || typeof root.querySelectorAll !== "function") return;
+        const valid = typeof proUrl === "string" && /^https:\\/\\/(?:buy|sandbox)\\.polar\\.sh\\//.test(proUrl);
+        root.querySelectorAll('[data-polar-checkout="1"]').forEach(function(el) {
+          if (valid) {
+            el.setAttribute("href", proUrl);
+            el.setAttribute("target", "_blank");
+            el.setAttribute("rel", "noopener");
+            el.removeAttribute("data-polar-unavailable");
+          } else {
+            el.setAttribute("data-polar-unavailable", "1");
+          }
+        });
+      }
+      window.__agentReadyHydratePolar = hydratePolarLinks;
+      window.__agentReadyConfigLoaded = false;
+      window.__agentReadyProUrl = null;
+
+      fetch("/api/v1/config", { headers: { Accept: "application/json" } })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(cfg) {
+          if (!cfg || !cfg.ok) return;
+          const proUrl = cfg.checkout && typeof cfg.checkout.pro === "string" ? cfg.checkout.pro : null;
+          window.__agentReadyConfigLoaded = true;
+          window.__agentReadyProUrl = proUrl;
+          hydratePolarLinks(document, proUrl);
+          const tpl = document.getElementById("pro-template");
+          if (tpl && tpl.content) hydratePolarLinks(tpl.content, proUrl);
+        })
+        .catch(function() {});
+
+      function recordUpgradeClick(el) {
+        var isInternal = false;
+        try {
+          isInternal = Boolean(navigator.webdriver) ||
+            localStorage.getItem("pistack_internal") === "1" ||
+            location.search.indexOf("internal=1") !== -1;
+        } catch {}
+        if (isInternal) return;
+        const tier = el.getAttribute("data-upgrade-tier") || "pro";
+        const source = el.getAttribute("data-upgrade-cta") || "ui";
+        const payload = JSON.stringify({ action: "upgrade_click", tier: tier, source: source });
+        if (navigator.sendBeacon) {
+          navigator.sendBeacon("/api/v1/intent", new Blob([payload], { type: "application/json" }));
+        } else {
+          fetch("/api/v1/intent", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: payload,
+            keepalive: true,
+          }).catch(function() {});
         }
       }
-    });
+
+      document.body.addEventListener("click", function(ev) {
+        var wiseBtn = ev.target && ev.target.closest ? ev.target.closest("[data-open-wise-modal]") : null;
+        if (wiseBtn) {
+          ev.preventDefault();
+          openWiseModal(wiseBtn);
+          return;
+        }
+        var up = ev.target && ev.target.closest ? ev.target.closest("[data-upgrade-cta]") : null;
+        if (up) {
+          var href = up.getAttribute("href") || "";
+          if (/^https:\\/\\/(?:buy|sandbox)\\.polar\\.sh\\//.test(href) || up.getAttribute("data-polar-checkout") === "1") {
+            ev.stopPropagation();
+          }
+          recordUpgradeClick(up);
+          if (up.getAttribute("data-polar-unavailable") === "1") {
+            ev.preventDefault();
+            openWiseModal(up);
+            return;
+          }
+        }
+        var cp = ev.target && ev.target.closest ? ev.target.closest("[data-copy-target]") : null;
+        if (cp) {
+          var id = cp.getAttribute("data-copy-target");
+          var el = id ? document.getElementById(id) : null;
+          if (el && navigator.clipboard) {
+            navigator.clipboard.writeText(el.textContent || "").then(function() {
+              var prev = cp.textContent;
+              cp.textContent = "Copied to clipboard";
+              setTimeout(function() { cp.textContent = prev; }, 1600);
+            });
+          }
+        }
+      });
+    })();
     document.querySelectorAll('[role="tablist"]').forEach(function(list) {
       var tabs = Array.from(list.querySelectorAll('[role="tab"]'));
       function activate(selected) {
@@ -404,14 +659,17 @@ export const diagnostics = [
 
 function renderProPanel(domain: string, checkout: string): string {
   return `<aside class="pro-panel">
-    <h3>AgentReady Pro for <span data-domain>${escapeHtml(domain)}</span> · $99/mo</h3>
-    <p>Connect Claude, Cursor and ChatGPT to your hosted Streamable HTTP MCP bridge<br>
+    <h3>Keep <span data-domain>${escapeHtml(domain)}</span> agent-ready after every deploy · $99/mo</h3>
+    <p>Upgrade to AgentReady Pro to run up to 500 monthly self-verified compilations, receive weekly drift alerts across all 25 rules, and keep your hosted Streamable HTTP MCP bridge live for Claude, Cursor, and ChatGPT:<br>
       <code data-bridge>https://agentready.pistacks.com/mcp/${escapeHtml(domain)}</code></p>
     <ul>
       <li>Weekly drift alerts across all 25 rules catch robots.txt changes and client-side rendering regressions before AI citations drop.</li>
-      <li>Unlimited self-verified <code>/llms.txt</code> and <code>/.well-known/mcp.json</code> compilations across your company domains.</li>
+      <li>500 monthly self-verified <code>/llms.txt</code> and <code>/.well-known/mcp.json</code> compilations across your company domains.</li>
     </ul>
-    <a class="btn btn-sig" href="${escapeHtml(checkout)}" data-upgrade-cta="post-audit-scorecard">Upgrade to Pro via Polar — $99/mo</a>
+    <div class="pro-actions">
+      <a class="btn btn-sig" href="${escapeHtml(checkout)}" data-upgrade-cta="post-audit-scorecard" data-polar-checkout="1" data-upgrade-tier="pro">Upgrade to Pro via Polar — $99/mo</a>
+      <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="pro" data-wise-domain="${escapeHtml(domain)}">Pay by Wise B2B invoice (USD/EUR/GBP/CAD)</button>
+    </div>
   </aside>`;
 }
 
@@ -548,7 +806,10 @@ export function renderHomePage(opts: {
           <h2 id="pro-cta-heading">Deploy continuous llms.txt &amp; Streamable HTTP MCP hosting with AgentReady Pro ($99/mo)</h2>
           <p style="margin:0;color:var(--ink-2)">Free domains include instant 25-rule scorecards, README SVG badges, and up to 3 monthly AI compiler dry-runs. Upgrade to AgentReady Pro ($99/mo) with an <code>AGRD</code> license key for 500 monthly recompiles, 2M Workers AI tokens, production hosted <code>POST /mcp/:domain</code> bridges, and drift monitoring.</p>
         </div>
-        <a class="btn btn-sig" href="${escapeHtml(opts.polarCheckoutUrl)}" data-upgrade-cta="home_card">Activate AgentReady Pro — $99/mo ${ICONS.arrowRight}</a>
+        <div class="pro-actions" style="margin-top:0">
+          <a class="btn btn-sig" href="${escapeHtml(opts.polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="home_card">Activate AgentReady Pro — $99/mo ${ICONS.arrowRight}</a>
+          <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="pro">Request Wise B2B invoice</button>
+        </div>
       </div>
     </section>
 
@@ -624,6 +885,13 @@ export function renderHomePage(opts: {
             var panel = document.getElementById("pro-template").content.cloneNode(true);
             panel.querySelector("[data-domain]").textContent = rep.domain;
             panel.querySelector("[data-bridge]").textContent += rep.domain;
+            var wiseTrigger = panel.querySelector("[data-wise-domain]");
+            if (wiseTrigger) wiseTrigger.setAttribute("data-wise-domain", rep.domain);
+            var upCta = panel.querySelector("[data-upgrade-cta]");
+            if (upCta) upCta.setAttribute("data-upgrade-cta", bun ? "post-compile-workbench" : "post-audit-workbench");
+            if (window.__agentReadyConfigLoaded && window.__agentReadyHydratePolar) {
+              window.__agentReadyHydratePolar(panel, window.__agentReadyProUrl);
+            }
             var card = mount.firstElementChild;
             card.insertBefore(panel, card.querySelector("#wb-llms")?.parentElement || null);
             if (mount.getBoundingClientRect().top > window.innerHeight / 2) {
@@ -999,7 +1267,7 @@ export function renderPricingPage(opts: { appOrigin: string; polarCheckoutUrl: s
         </ul>
         <a class="btn btn-sec" href="/">Run Free Audit</a>
       </section>
-      <section class="card" style="border:2px solid var(--ink)" aria-labelledby="tier-pro">
+      <section class="card" id="upgrade-pro" style="border:2px solid var(--ink)" aria-labelledby="tier-pro">
         <h2 id="tier-pro">AgentReady Pro</h2>
         <p class="num" style="font-size:2rem;font-weight:800;margin:.25rem 0">$99<span style="font-size:1rem;font-weight:500;color:var(--ink-3)"> / month</span></p>
         <p style="color:var(--ink-2)">For B2B SaaS teams shipping verified <code>/llms.txt</code> and hosted Streamable HTTP MCP endpoints in production.</p>
@@ -1009,7 +1277,10 @@ export function renderPricingPage(opts: { appOrigin: string; polarCheckoutUrl: s
           <li>Production hosted <code>POST /mcp/:domain</code> Streamable HTTP MCP bridge</li>
           <li>CI/CD REST API &amp; remote MCP tool access for deploy-time regression gates</li>
         </ul>
-        <a class="btn btn-sig" href="${escapeHtml(opts.polarCheckoutUrl)}" data-upgrade-cta="pricing_pro">Subscribe via Polar — $99/mo ${ICONS.arrowRight}</a>
+        <div class="pro-actions">
+          <a class="btn btn-sig" href="${escapeHtml(opts.polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="pricing_pro">Subscribe via Polar — $99/mo ${ICONS.arrowRight}</a>
+          <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="pro">Request Wise B2B invoice (USD/EUR/GBP/CAD)</button>
+        </div>
       </section>
     </div>
   `;
@@ -1188,7 +1459,8 @@ export function renderComparisonPage({ a, b, appOrigin, polarCheckoutUrl }: Page
         <h1>${escapeHtml(result)}</h1>
         <div class="scores">${score(a)}${score(b)}</div>
         <div class="samples">
-          <a class="btn btn-sig" href="${escapeHtml(polarCheckoutUrl)}" data-ops-upgrade="compare-page" data-upgrade-cta="compare-page">${winner ? "Fix the Losing Domain in 60s with AgentReady Pro ($99/mo)" : "Improve Both Domains with AgentReady Pro ($99/mo)"}</a>
+          <a class="btn btn-sig" href="${escapeHtml(polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="compare-page">${winner ? "Fix the Losing Domain in 60s with AgentReady Pro ($99/mo)" : "Improve Both Domains with AgentReady Pro ($99/mo)"}</a>
+          <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="pro">Request Wise B2B invoice</button>
           <button class="btn btn-sec" data-copy-target="share-url">Copy share URL</button>
           <button class="btn btn-sec" data-copy-target="share-badge">Copy Markdown badge</button>
         </div>
@@ -1241,7 +1513,8 @@ export function renderAgencyPage({ appOrigin, polarCheckoutUrl }: PageOptions): 
         <p>Call <code>compile_verified_llms_txt</code> or <code>POST /api/v1/compile</code> with the same domain. For Pro REST calls, send your key in <code>X-AgentReady-License</code> from your server.</p>
         <p>Host <code>bundle.llmsTxt</code> at the client’s <code>/llms.txt</code>. AgentReady hosts the bridge at <code>/mcp/:domain</code>. Give the client <code>bundle.hostedMcpEndpoint</code> to connect their tools.</p>
         <div class="samples">
-          <a class="btn btn-sig" data-upgrade-cta="agency-page" data-ops-upgrade="agency-page" href="${escapeHtml(polarCheckoutUrl)}">Get AgentReady Pro · $99/mo</a>
+          <a class="btn btn-sig" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="agency-page" href="${escapeHtml(polarCheckoutUrl)}">Get AgentReady Pro · $99/mo</a>
+          <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="agency">Request Wise B2B invoice</button>
           <a class="btn btn-sec" href="/docs">REST &amp; MCP docs</a>
         </div>
       </section>

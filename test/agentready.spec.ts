@@ -1463,7 +1463,7 @@ describe("Head-to-head comparisons and agency audits", () => {
       expect(html).toContain(">Winner</span>");
       expect(html.match(/data-rule="AR-\d+"/g)).toHaveLength(25);
       expect(html).toContain("How to close the gap");
-      expect(html).toContain('data-ops-upgrade="compare-page"');
+      expect(html).toContain('data-upgrade-cta="compare-page"');
       expect(html).toContain(`/badge/strong.example.com.svg)](${origin}/compare/${pair})`);
       expect(html).toContain('data-copy-target="share-url"');
     }
