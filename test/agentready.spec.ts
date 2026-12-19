@@ -14,6 +14,7 @@ import {
   AUDIT_PATHS,
   auditDomain,
   evaluateDomainResources,
+  extractDomainInput,
   fetchResourceSafe,
   isPrivateOrReservedIpv4,
   normalizeAndValidateDomain,
@@ -882,6 +883,189 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     const optRes = await SELF.fetch("https://agentready.pistacks.com/mcp", { method: "OPTIONS" });
     expect(optRes.status).toBe(204);
     expect(optRes.headers.get("access-control-allow-origin")).toBe("*");
+  });
+
+  it("exposes concrete domain examples in tools/list schema", async () => {
+    const listRes = await SELF.fetch("https://agentready.pistacks.com/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 20, method: "tools/list" }),
+    });
+    const listJson = (await listRes.json()) as { result: { tools: McpToolDef[] } };
+    for (const tool of listJson.result.tools) {
+      expect(tool.inputSchema.required).toContain("domain");
+      expect(tool.inputSchema.properties.domain.examples?.length).toBeGreaterThan(0);
+      expect(tool.description).toContain("domain");
+    }
+  });
+
+  it("extracts domain input from alias keys, case-insensitive keys, and wrapped URLs while preserving SSRF checks", () => {
+    for (const [payload, expected] of [
+      [{ domain: "stripe.com" }, "stripe.com"],
+      [{ url: "https://stripe.com/docs?ref=1" }, "stripe.com"],
+      [{ website: "http://example.com/" }, "example.com"],
+      [{ site: "www.example.com/" }, "www.example.com"],
+      [{ host: "  docs.cloudflare.com  " }, "docs.cloudflare.com"],
+      [{ hostname: "api.github.com" }, "api.github.com"],
+      [{ target: "`https://stripe.com/pricing`" }, "stripe.com"],
+      [{ endpoint: "<https://example.com/v1>" }, "example.com"],
+      [{ URL: "[stripe.com](https://stripe.com/docs)" }, "stripe.com"],
+      [{ domain: "   ", url: '"https://example.org/about"' }, "example.org"],
+    ] as const) {
+      const extracted = extractDomainInput(payload);
+      const normalized = normalizeAndValidateDomain(extracted);
+      expect(normalized, `Expected ${JSON.stringify(payload)} to normalize`).toEqual({
+        ok: true,
+        domain: expected,
+        originUrl: `https://${expected}`,
+      });
+    }
+
+    // Empty, non-string, and malformed inputs
+    for (const badPayload of [
+      {},
+      { domain: "" },
+      { domain: "   " },
+      { domain: '""' },
+      { domain: "``" },
+      { domain: "<>" },
+      { domain: 12345 },
+      { url: null },
+      { website: ["example.com"] },
+      null,
+      ["example.com"],
+    ]) {
+      const extracted = extractDomainInput(badPayload);
+      expect(normalizeAndValidateDomain(extracted).ok, `Expected ${JSON.stringify(badPayload)} to fail`).toBe(false);
+    }
+
+    // SSRF attempts via alias keys, priority-conflict objects, and markdown wrappers must all be blocked
+    for (const ssrfPayload of [
+      { url: "http://127.0.0.1" },
+      { website: "http://169.254.169.254/latest/meta-data/" },
+      { site: "http://localhost:8080" },
+      { host: "metadata.google.internal" },
+      { hostname: "[::1]" },
+      { target: "https://user:pass@example.com" },
+      { endpoint: "https://example.com:8443" },
+      { domain: "http://127.0.0.1", url: "https://stripe.com" },
+      { url: "[safe](http://127.0.0.1)" },
+      { url: "<http://169.254.169.254>" },
+      { url: "`localhost`" },
+    ]) {
+      const extracted = extractDomainInput(ssrfPayload);
+      expect(normalizeAndValidateDomain(extracted).ok, `Expected SSRF ${JSON.stringify(ssrfPayload)} to be blocked`).toBe(false);
+    }
+  });
+
+  it.each([
+    ["url alias with full URL + path", { url: "https://mcp-target.io/docs/getting-started?v=2" }],
+    ["website alias with http scheme", { website: "http://mcp-target.io/" }],
+    ["site alias with trailing slash", { site: "mcp-target.io/" }],
+    ["host alias with whitespace", { host: "  mcp-target.io  " }],
+    ["hostname alias", { hostname: "mcp-target.io" }],
+    ["target alias wrapped in markdown link", { target: "[MCP Target](https://mcp-target.io/docs)" }],
+    ["endpoint alias wrapped in backticks", { endpoint: "`https://mcp-target.io/api`" }],
+    ["JSON-stringified arguments", JSON.stringify({ url: "https://mcp-target.io/pricing" })],
+  ])("accepts %s in global POST /mcp audit_domain_agent_readiness", async (_label, argsPayload) => {
+    const res = await invokeWorker(
+      new Request("https://agentready.pistacks.com/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 21,
+          method: "tools/call",
+          params: { name: "audit_domain_agent_readiness", arguments: argsPayload },
+        }),
+      }),
+      { externalFetcher: mcpMockFetch },
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      result: { isError?: boolean; structuredContent?: { domain: string; totalScore: number } };
+    };
+    expect(body.result.isError).toBeUndefined();
+    expect(body.result.structuredContent?.domain).toBe("mcp-target.io");
+    expect(body.result.structuredContent?.totalScore).toBeGreaterThan(50);
+  });
+
+  it("accepts alias keys in compile_verified_llms_txt and top-level params fallback", async () => {
+    const res = await invokeWorker(
+      new Request("https://agentready.pistacks.com/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 22,
+          method: "tools/call",
+          params: { name: "compile_verified_llms_txt", url: "https://mcp-target.io/docs" },
+        }),
+      }),
+      { externalFetcher: mcpMockFetch },
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      result: { isError?: boolean; structuredContent?: { domain: string } };
+    };
+    expect(body.result.isError).toBeUndefined();
+    expect(body.result.structuredContent?.domain).toBe("mcp-target.io");
+  });
+
+  it("blocks SSRF attempts and empty payloads via alias keys on POST /mcp", async () => {
+    for (const [argsPayload, expectedText] of [
+      [{ url: "http://127.0.0.1" }, "SSRF protection"],
+      [{ website: "http://169.254.169.254/latest/meta-data/" }, "SSRF protection"],
+      [{ target: "https://example.com:8080" }, "Non-standard ports"],
+      [{}, "Enter a public domain name"],
+      [{ domain: 123 }, "Enter a public domain name"],
+    ] as const) {
+      const res = await invokeWorker(
+        new Request("https://agentready.pistacks.com/mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 23,
+            method: "tools/call",
+            params: { name: "audit_domain_agent_readiness", arguments: argsPayload },
+          }),
+        }),
+        { externalFetcher: mcpMockFetch },
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      expect(body.result.isError).toBe(true);
+      expect(body.result.content[0].text).toContain(expectedText);
+    }
+  });
+
+  it("accepts alias keys on REST POST /api/v1/audit while blocking SSRF via alias keys", async () => {
+    const okRes = await invokeWorker(
+      new Request("https://agentready.pistacks.com/api/v1/audit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "https://mcp-target.io/docs" }),
+      }),
+      { externalFetcher: mcpMockFetch },
+    );
+    expect(okRes.status).toBe(200);
+    const okBody = (await okRes.json()) as { ok: boolean; report: { domain: string } };
+    expect(okBody.ok).toBe(true);
+    expect(okBody.report.domain).toBe("mcp-target.io");
+
+    const ssrfRes = await invokeWorker(
+      new Request("https://agentready.pistacks.com/api/v1/audit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "http://169.254.169.254" }),
+      }),
+      { externalFetcher: mcpMockFetch },
+    );
+    expect(ssrfRes.status).toBe(400);
+    const ssrfBody = (await ssrfRes.json()) as { ok: boolean; error: string };
+    expect(ssrfBody.ok).toBe(false);
+    expect(ssrfBody.error).toContain("SSRF protection");
   });
 });
 

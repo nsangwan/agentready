@@ -145,18 +145,77 @@ export function validatePublicHostname(rawHost: string): { ok: true; hostname: s
   return { ok: true, hostname };
 }
 
+export const DOMAIN_INPUT_KEYS = [
+  "domain",
+  "url",
+  "website",
+  "site",
+  "host",
+  "hostname",
+  "target",
+  "endpoint",
+] as const;
+
+export function extractDomainInput(input: unknown): string {
+  if (typeof input === "string") return input;
+  if (!input || typeof input !== "object" || Array.isArray(input)) return "";
+  const record = input as Record<string, unknown>;
+  for (const key of DOMAIN_INPUT_KEYS) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) {
+      return value;
+    }
+  }
+  const lowerMap = new Map<string, string>();
+  for (const [k, v] of Object.entries(record)) {
+    if (typeof v === "string" && v.trim()) {
+      const lower = k.toLowerCase();
+      if (!lowerMap.has(lower)) lowerMap.set(lower, v);
+    }
+  }
+  for (const key of DOMAIN_INPUT_KEYS) {
+    const value = lowerMap.get(key);
+    if (value) return value;
+  }
+  return "";
+}
+
+function unwrapDomainToken(input: string): string {
+  let value = input.trim();
+  // Unwrap markdown link: [label](target)
+  const mdLink = /^\[[^\]]*\]\(([^)\s]+)\)$/.exec(value);
+  if (mdLink) {
+    value = mdLink[1].trim();
+  }
+  // Unwrap a single matching pair of backticks, quotes, or angle brackets
+  if (
+    value.length >= 2 &&
+    ((value.startsWith("`") && value.endsWith("`")) ||
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")) ||
+      (value.startsWith("<") && value.endsWith(">")))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+
 export function normalizeAndValidateDomain(
   rawInput: string,
 ): { ok: true; domain: string; originUrl: string } | { ok: false; error: string } {
   if (typeof rawInput !== "string") {
     return { ok: false, error: "Domain input must be a string." };
   }
-  const trimmed = rawInput.trim();
-  if (!trimmed) {
+  const rawTrimmed = rawInput.trim();
+  if (!rawTrimmed) {
     return { ok: false, error: "Enter a public domain name to run the Agent-Readiness audit." };
   }
-  if (trimmed.length > 512) {
+  if (rawTrimmed.length > 512) {
     return { ok: false, error: "Input URL exceeds maximum allowed length." };
+  }
+  const trimmed = unwrapDomainToken(rawTrimmed);
+  if (!trimmed) {
+    return { ok: false, error: "Enter a public domain name to run the Agent-Readiness audit." };
   }
 
   let candidate = trimmed;

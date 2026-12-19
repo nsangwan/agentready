@@ -29,7 +29,7 @@ import {
   renderPricingPage,
   escapeHtml,
 } from "./ui";
-import { auditDomain, normalizeAndValidateDomain } from "./verifier";
+import { auditDomain, extractDomainInput, normalizeAndValidateDomain } from "./verifier";
 
 export { AgentReadyDO };
 
@@ -162,13 +162,15 @@ const GLOBAL_MCP_TOOLS: McpToolDef[] = [
       openWorldHint: true,
     },
     description:
-      "Execute a deterministic 25-rule Agent-Readiness audit on any public HTTPS domain across AI crawler permissions, SSR content signal, llms.txt syntax, JSON-LD entities, and MCP discovery.",
+      'Execute a deterministic 25-rule Agent-Readiness audit on any public HTTPS domain across AI crawler permissions, SSR content signal, llms.txt syntax, JSON-LD entities, and MCP discovery. Pass the target site in the required `domain` argument, e.g. {"domain": "stripe.com"} or {"domain": "https://stripe.com"}.',
     inputSchema: {
       type: "object",
       properties: {
         domain: {
           type: "string",
-          description: "Public hostname or HTTPS URL to audit, for example example.com or https://example.com.",
+          description:
+            'Required public domain name or HTTP/HTTPS URL to audit (common aliases such as url, website, site, host, hostname, target, or endpoint are also accepted). Examples: "stripe.com", "https://docs.stripe.com".',
+          examples: ["stripe.com", "https://example.com"],
         },
       },
       required: ["domain"],
@@ -185,13 +187,15 @@ const GLOBAL_MCP_TOOLS: McpToolDef[] = [
       openWorldHint: true,
     },
     description:
-      "Synthesize a spec-compliant /llms.txt and /.well-known/mcp.json + hosted Streamable HTTP MCP bridge for a public domain, dry-run all 25 verifier rules, and return the Before -> After score diff.",
+      'Synthesize a spec-compliant /llms.txt and /.well-known/mcp.json + hosted Streamable HTTP MCP bridge for a public domain, dry-run all 25 verifier rules, and return the Before -> After score diff. Pass the target site in the required `domain` argument, e.g. {"domain": "stripe.com"}.',
     inputSchema: {
       type: "object",
       properties: {
         domain: {
           type: "string",
-          description: "Public hostname or HTTPS URL to compile into llms.txt and an MCP manifest, for example example.com or https://example.com.",
+          description:
+            'Required public domain name or HTTP/HTTPS URL to compile into /llms.txt and /.well-known/mcp.json (common aliases such as url, website, site, host, hostname, target, or endpoint are also accepted). Examples: "stripe.com", "https://example.com".',
+          examples: ["stripe.com", "https://example.com"],
         },
         licenseKey: {
           type: "string",
@@ -632,6 +636,26 @@ function negotiateMcpVersion(requested: unknown): string {
   return "2025-06-18";
 }
 
+function parseMcpToolArguments(params: Record<string, unknown> | undefined): Record<string, unknown> {
+  const rawArgs = params?.arguments;
+  if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    return rawArgs as Record<string, unknown>;
+  }
+  if (typeof rawArgs === "string") {
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      if (rawArgs.trim()) {
+        return { domain: rawArgs };
+      }
+    }
+  }
+  return {};
+}
+
 async function handleGlobalMcpMessage(
   msg: JsonRpcRequest,
   env: WorkerEnv,
@@ -687,10 +711,7 @@ async function handleGlobalMcpMessage(
 
   if (msg.method === "tools/call") {
     const toolName = typeof msg.params?.name === "string" ? msg.params.name : "";
-    const args =
-      msg.params?.arguments && typeof msg.params.arguments === "object"
-        ? (msg.params.arguments as Record<string, unknown>)
-        : {};
+    const args = parseMcpToolArguments(msg.params);
 
     emitTelemetry(ctx, {
       kind: "funnel", stage: "mcp_call", route: "/mcp",
@@ -698,7 +719,7 @@ async function handleGlobalMcpMessage(
     }, telemetryFetcher);
 
     if (toolName === "audit_domain_agent_readiness") {
-      const domainArg = typeof args.domain === "string" ? args.domain : "";
+      const domainArg = extractDomainInput(args) || extractDomainInput(msg.params);
       const res = await executeAndPersistAudit(
         domainArg,
         env,
@@ -747,7 +768,7 @@ async function handleGlobalMcpMessage(
     }
 
     if (toolName === "compile_verified_llms_txt") {
-      const domainArg = typeof args.domain === "string" ? args.domain : "";
+      const domainArg = extractDomainInput(args) || extractDomainInput(msg.params);
       const licenseArg = typeof args.licenseKey === "string" ? args.licenseKey : undefined;
       const res = await executeAndPersistCompile({
         rawDomain: domainArg,
@@ -1256,13 +1277,17 @@ async function routeRequest(
 
       if (ct.includes("application/x-www-form-urlencoded") || ct.includes("multipart/form-data")) {
         const fd = await request.formData();
-        rawDomain = String(fd.get("domain") ?? "");
+        const formObj: Record<string, unknown> = {};
+        for (const [k, v] of fd.entries()) {
+          if (typeof v === "string" && !(k in formObj)) formObj[k] = v;
+        }
+        rawDomain = extractDomainInput(formObj);
         isBrowserForm = !(request.headers.get("accept") || "").includes("application/json");
       } else {
         try {
-          const body = (await request.json()) as { domain?: string; source?: string };
-          sample = body?.source === "sample";
-          rawDomain = typeof body?.domain === "string" ? body.domain : "";
+          const body = (await request.json()) as Record<string, unknown> | null;
+          sample = Boolean(body && typeof body === "object" && !Array.isArray(body) && body.source === "sample");
+          rawDomain = extractDomainInput(body);
         } catch {
           return jsonResponse({ ok: false, error: "Invalid JSON request body." }, 400);
         }
@@ -1314,16 +1339,20 @@ async function routeRequest(
     }
 
     if (method === "POST" && path === "/api/v1/compile") {
-      let body: { domain?: string; licenseKey?: string };
+      let body: Record<string, unknown> | null;
       try {
-        body = (await request.json()) as { domain?: string; licenseKey?: string };
+        body = (await request.json()) as Record<string, unknown> | null;
       } catch {
         return jsonResponse({ ok: false, error: "Invalid JSON request body." }, 400);
       }
 
       const headerKey = request.headers.get("x-agentready-license") ?? undefined;
-      const licenseKey = body.licenseKey || headerKey;
-      const rawDomain = typeof body.domain === "string" ? body.domain : "";
+      const bodyKey =
+        body && typeof body === "object" && !Array.isArray(body) && typeof body.licenseKey === "string"
+          ? body.licenseKey
+          : undefined;
+      const licenseKey = bodyKey || headerKey;
+      const rawDomain = extractDomainInput(body);
 
       const compiled = await executeAndPersistCompile({
         rawDomain,

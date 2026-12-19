@@ -95,7 +95,15 @@ export type McpToolDef = {
   description: string;
   inputSchema: {
     type: "object";
-    properties: Record<string, { type: string; description: string; default?: string | number | boolean | null }>;
+    properties: Record<
+      string,
+      {
+        type: string;
+        description: string;
+        default?: string | number | boolean | null;
+        examples?: string[];
+      }
+    >;
     required?: string[];
   };
 };
