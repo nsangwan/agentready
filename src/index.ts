@@ -47,17 +47,41 @@ type FetcherOverride = {
 
 const INDEXNOW_KEY = "a6e774ead72026f192b4c8d1e3a5f092";
 
-function proUpgrade(domain: string, checkoutUrl: string) {
+function proUpgrade(domain: string, appOrigin: string, livePolarCheckoutUrl: string | null) {
   return {
     plan: "AgentReady Pro ($99/mo)",
-    hostedMcpBridgeUrl: `https://agentready.pistacks.com/mcp/${domain}`,
+    hostedMcpBridgeUrl: `${appOrigin}/mcp/${domain}`,
     deliverables: [
       "Hosted Streamable HTTP MCP bridge for Claude, Cursor and ChatGPT",
       "Weekly drift alerts across all 25 rules",
       "Unlimited self-verified /llms.txt and /.well-known/mcp.json compilations across company domains",
     ],
-    checkoutUrl,
+    ...(livePolarCheckoutUrl
+      ? { checkoutUrl: livePolarCheckoutUrl }
+      : { pricingUrl: `${appOrigin}/pricing#upgrade-pro` }),
   };
+}
+
+function formatMcpToolError(
+  prefix: string,
+  toolName: "audit_domain_agent_readiness" | "compile_verified_llms_txt",
+  error: string,
+  appOrigin: string,
+  livePolarCheckoutUrl: string | null,
+): string {
+  const example = JSON.stringify({
+    name: toolName,
+    arguments: { domain: "example.com" },
+  });
+  const parts = [
+    `${prefix}: ${error}`,
+    `Example valid params: ${example}.`,
+    `Workbench & docs: ${appOrigin}`,
+  ];
+  if (livePolarCheckoutUrl) {
+    parts.push(`AgentReady Pro ($99/mo): ${livePolarCheckoutUrl}`);
+  }
+  return parts.join(" ");
 }
 
 const CORS_HEADERS: Record<string, string> = {
@@ -235,7 +259,7 @@ function buildOwnRobotsTxt(appOrigin: string): string {
   ].join("\n");
 }
 
-function buildOwnLlmsTxt(appOrigin: string): string {
+function buildOwnLlmsTxt(appOrigin: string, livePolarCheckoutUrl: string | null): string {
   return [
     "# AgentReady",
     "",
@@ -250,12 +274,18 @@ function buildOwnLlmsTxt(appOrigin: string): string {
     `- [Public B2B Agent-Readiness Benchmark](${appOrigin}/leaderboard): Live leaderboard comparing verified scores across SaaS and infrastructure domains.`,
     `- [Bulk audits for agencies and DevRel](${appOrigin}/b2b-agency-api): REST and MCP workflows for 20–200 domains.`,
     ...comparisons.map(({ label, path }) => `- [${label}](${appOrigin}${path}): Compare all 25 readiness rules.`),
-    `- [AgentReady Pro Pricing](${appOrigin}/pricing): Free public verifier tier and $99/mo Pro continuous compilation and hosted MCP tier.`,
+    `- [AgentReady Pro Pricing](${appOrigin}/pricing): Free unlimited 25-rule domain audits (3 free compilations/month) and $99/mo Pro continuous compilation and hosted MCP tier.`,
+    ...(livePolarCheckoutUrl
+      ? [
+          `- [Upgrade to AgentReady Pro ($99/mo)](${livePolarCheckoutUrl}): Direct Polar checkout for hosted Streamable HTTP MCP bridges, weekly drift alerts, and unlimited compilations.`,
+        ]
+      : []),
     "",
     "## Machine APIs & MCP Discovery",
     "",
     `- [MCP & REST API Documentation](${appOrigin}/docs): Integration reference for POST /mcp, POST /mcp/:domain, POST /api/v1/audit, and POST /api/v1/compile.`,
-    `- [Global Streamable HTTP MCP Server](${appOrigin}/mcp): JSON-RPC 2.0 MCP server exposing audit_domain_agent_readiness and compile_verified_llms_txt.`,
+    `- [Global Streamable HTTP MCP Server](${appOrigin}/mcp): JSON-RPC 2.0 MCP server exposing audit_domain_agent_readiness (pass {"domain": "example.com"}) and compile_verified_llms_txt.`,
+    `- [MCP Server Card](${appOrigin}/.well-known/mcp/server-card.json): Machine-readable MCP server card with Streamable HTTP transport endpoint, capabilities, and tool definitions.`,
     `- [MCP Discovery Manifest](${appOrigin}/.well-known/mcp.json): Machine-readable Streamable HTTP discovery metadata and tool schemas.`,
     `- [OpenAPI 3.1 Specification](${appOrigin}/openapi.json): REST API schema for automated CI/CD verification gates.`,
     "",
@@ -265,6 +295,53 @@ function buildOwnLlmsTxt(appOrigin: string): string {
     `- [Terms of Service](${appOrigin}/terms): Service terms for public domain audits and AgentReady Pro subscriptions.`,
     "",
   ].join("\n");
+}
+
+function buildOwnServerCard(
+  appOrigin: string,
+  livePolarCheckoutUrl: string | null,
+): Record<string, unknown> {
+  const mcpEndpoint = `${appOrigin}/mcp`;
+  return {
+    serverInfo: {
+      name: registry.name,
+      title: registry.title,
+      version: registry.version,
+      description: registry.description,
+      websiteUrl: appOrigin,
+      icons: registry.icons,
+    },
+    mcpEndpoint,
+    transport: {
+      type: "streamable-http",
+      endpoint: mcpEndpoint,
+    },
+    capabilities: {
+      tools: {
+        listChanged: false,
+      },
+    },
+    authentication: {
+      type: "none",
+      documentation: `${appOrigin}/docs`,
+    },
+    discovery: {
+      mcpManifest: `${appOrigin}/.well-known/mcp.json`,
+      serverCard: `${appOrigin}/.well-known/mcp/server-card.json`,
+      llmsTxt: `${appOrigin}/llms.txt`,
+      openApi: `${appOrigin}/openapi.json`,
+    },
+    ...(livePolarCheckoutUrl
+      ? {
+          pricing: {
+            freeTier: "Unlimited 25-rule domain audits + 3 free compilations/month",
+            proPlan: "AgentReady Pro ($99/mo)",
+            checkoutUrl: livePolarCheckoutUrl,
+          },
+        }
+      : {}),
+    tools: GLOBAL_MCP_TOOLS,
+  };
 }
 
 function buildOwnMcpManifest(appOrigin: string): Record<string, unknown> {
@@ -636,21 +713,70 @@ function negotiateMcpVersion(requested: unknown): string {
   return "2025-06-18";
 }
 
-function parseMcpToolArguments(params: Record<string, unknown> | undefined): Record<string, unknown> {
-  const rawArgs = params?.arguments;
-  if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
-    return rawArgs as Record<string, unknown>;
+const MCP_ARGS_MAX_JSON_CHARS = 8_192;
+const MCP_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function sanitizePlainObject(obj: Record<string, unknown>): Record<string, unknown> {
+  const safe: Record<string, unknown> = Object.create(null);
+  let count = 0;
+  for (const key of Object.keys(obj)) {
+    if (count >= 64) break;
+    if (MCP_FORBIDDEN_KEYS.has(key)) continue;
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+    safe[key] = obj[key];
+    count += 1;
+  }
+  return safe;
+}
+
+function coerceMcpArgsContainer(rawArgs: unknown, depth: number = 0): Record<string, unknown> {
+  if (depth > 3 || rawArgs == null) return {};
+  if (Array.isArray(rawArgs)) {
+    return { domain: rawArgs };
+  }
+  if (typeof rawArgs === "object") {
+    const proto = Object.getPrototypeOf(rawArgs);
+    if (proto === Object.prototype || proto === null) {
+      return sanitizePlainObject(rawArgs as Record<string, unknown>);
+    }
+    return {};
   }
   if (typeof rawArgs === "string") {
-    try {
-      const parsed = JSON.parse(rawArgs);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      if (rawArgs.trim()) {
+    const trimmed = rawArgs.trim();
+    if (!trimmed) return {};
+    if (trimmed.length <= MCP_ARGS_MAX_JSON_CHARS) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (typeof parsed === "string") {
+          return coerceMcpArgsContainer(parsed, depth + 1);
+        }
+        if (Array.isArray(parsed)) {
+          return { domain: parsed };
+        }
+        if (parsed && typeof parsed === "object") {
+          const proto = Object.getPrototypeOf(parsed);
+          if (proto === Object.prototype || proto === null) {
+            return sanitizePlainObject(parsed as Record<string, unknown>);
+          }
+        }
+        return {};
+      } catch {
         return { domain: rawArgs };
       }
+    }
+    return { domain: rawArgs };
+  }
+  return {};
+}
+
+function parseMcpToolArguments(params: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!params || typeof params !== "object") return {};
+  const candidateKeys = ["arguments", "args", "input", "data", "request", "params"] as const;
+  for (const key of candidateKeys) {
+    if (!Object.prototype.hasOwnProperty.call(params, key)) continue;
+    const coerced = coerceMcpArgsContainer(params[key]);
+    if (Object.keys(coerced).length > 0) {
+      return coerced;
     }
   }
   return {};
@@ -718,6 +844,8 @@ async function handleGlobalMcpMessage(
       context: { scope: "global", tool: safeText(toolName, 80) },
     }, telemetryFetcher);
 
+    const livePolarCheckoutUrl = validatePolarCheckoutUrl(env.POLAR_CHECKOUT_URL);
+
     if (toolName === "audit_domain_agent_readiness") {
       const domainArg = extractDomainInput(args) || extractDomainInput(msg.params);
       const res = await executeAndPersistAudit(
@@ -743,13 +871,24 @@ async function handleGlobalMcpMessage(
           id,
           result: {
             isError: true,
-            content: [{ type: "text", text: `Audit rejected: ${res.error}` }],
+            content: [
+              {
+                type: "text",
+                text: formatMcpToolError(
+                  "Audit rejected",
+                  "audit_domain_agent_readiness",
+                  res.error,
+                  appOrigin,
+                  livePolarCheckoutUrl,
+                ),
+              },
+            ],
           },
         };
       }
       const summary = {
         domain: res.report.domain,
-        proUpgrade: proUpgrade(res.report.domain, env.POLAR_CHECKOUT_URL),
+        proUpgrade: proUpgrade(res.report.domain, appOrigin, livePolarCheckoutUrl),
         totalScore: res.report.totalScore,
         grade: res.report.grade,
         scorecardUrl: `${appOrigin}/audit/${res.report.domain}`,
@@ -769,7 +908,10 @@ async function handleGlobalMcpMessage(
 
     if (toolName === "compile_verified_llms_txt") {
       const domainArg = extractDomainInput(args) || extractDomainInput(msg.params);
-      const licenseArg = typeof args.licenseKey === "string" ? args.licenseKey : undefined;
+      const licenseArg =
+        Object.prototype.hasOwnProperty.call(args, "licenseKey") && typeof args.licenseKey === "string"
+          ? args.licenseKey
+          : undefined;
       const res = await executeAndPersistCompile({
         rawDomain: domainArg,
         licenseKey: licenseArg,
@@ -792,13 +934,24 @@ async function handleGlobalMcpMessage(
           id,
           result: {
             isError: true,
-            content: [{ type: "text", text: `Compile error (${res.code}): ${res.error}` }],
+            content: [
+              {
+                type: "text",
+                text: formatMcpToolError(
+                  `Compile error (${res.code})`,
+                  "compile_verified_llms_txt",
+                  res.error,
+                  appOrigin,
+                  livePolarCheckoutUrl,
+                ),
+              },
+            ],
           },
         };
       }
       const payload = {
         domain: res.bundle.domain,
-        proUpgrade: proUpgrade(res.bundle.domain, env.POLAR_CHECKOUT_URL),
+        proUpgrade: proUpgrade(res.bundle.domain, appOrigin, livePolarCheckoutUrl),
         beforeScore: res.bundle.beforeScore,
         afterScore: res.bundle.afterScore,
         scoreDelta: res.bundle.scoreDelta,
@@ -1000,7 +1153,8 @@ async function routeRequest(
   const path = url.pathname;
   const method = request.method.toUpperCase();
   const appOrigin = (env.APP_ORIGIN || `${url.protocol}//${url.host}`).replace(/\/$/, "");
-  const polarCheckoutUrl = validatePolarCheckoutUrl(env.POLAR_CHECKOUT_URL) ?? `${appOrigin}/pricing#upgrade-pro`;
+  const livePolarCheckoutUrl = validatePolarCheckoutUrl(env.POLAR_CHECKOUT_URL);
+  const polarCheckoutUrl = livePolarCheckoutUrl ?? `${appOrigin}/pricing#upgrade-pro`;
   const probeFetcherFor = (rawDom: string) =>
     resolveProbeFetcher(rawDom, appOrigin, env, ctx, overrides?.externalFetcher);
 
@@ -1035,13 +1189,19 @@ async function routeRequest(
     }
 
     if (method === "GET" && path === "/llms.txt") {
-      return new Response(buildOwnLlmsTxt(appOrigin), {
+      return new Response(buildOwnLlmsTxt(appOrigin, livePolarCheckoutUrl), {
         status: 200,
         headers: {
           "Content-Type": "text/markdown; charset=utf-8",
           "Cache-Control": "public, max-age=1800",
           ...CORS_HEADERS,
         },
+      });
+    }
+
+    if (method === "GET" && path === "/.well-known/mcp/server-card.json") {
+      return jsonResponse(buildOwnServerCard(appOrigin, livePolarCheckoutUrl), 200, {
+        "Cache-Control": "public, max-age=1800",
       });
     }
 

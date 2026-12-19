@@ -911,6 +911,28 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
       [{ endpoint: "<https://example.com/v1>" }, "example.com"],
       [{ URL: "[stripe.com](https://stripe.com/docs)" }, "stripe.com"],
       [{ domain: "   ", url: '"https://example.org/about"' }, "example.org"],
+      [{ origin: "https://stripe.com" }, "stripe.com"],
+      [{ store: "mystore.com" }, "mystore.com"],
+      [{ shop: "https://myshop.io/products" }, "myshop.io"],
+      [{ store_url: "https://store.example.com/" }, "store.example.com"],
+      [{ site_url: "https://site.example.com/docs" }, "site.example.com"],
+      [{ website_url: "https://web.example.com" }, "web.example.com"],
+      [{ merchant_url: "https://merchant.example.com" }, "merchant.example.com"],
+      [{ "site-url": "https://kebab.example.com" }, "kebab.example.com"],
+      [{ storeUrl: "https://camel.example.com" }, "camel.example.com"],
+      [{ input: "https://input.example.com" }, "input.example.com"],
+      [{ query: "query.example.com" }, "query.example.com"],
+      [{ website: ["example.com"] }, "example.com"],
+      [["example.com"], "example.com"],
+      [{ params: { domain: "nested-params.example.com" } }, "nested-params.example.com"],
+      [{ data: { site_url: "https://nested-data.example.com/home" } }, "nested-data.example.com"],
+      [{ request: { target: "<https://nested-req.example.com>" } }, "nested-req.example.com"],
+      [{ arguments: { store_url: "https://nested-args.example.com" } }, "nested-args.example.com"],
+      [{ input: JSON.stringify({ merchant_url: "https://json-in-field.example.com" }) }, "json-in-field.example.com"],
+      [JSON.stringify("stringified-bare.example.com"), "stringified-bare.example.com"],
+      [JSON.stringify(["stringified-array.example.com"]), "stringified-array.example.com"],
+      [{ target: "`[Example](https://nested-md.example.com/docs)`" }, "nested-md.example.com"],
+      [{ target: '[Example](<https://titled-md.example.com> "Example")' }, "titled-md.example.com"],
     ] as const) {
       const extracted = extractDomainInput(payload);
       const normalized = normalizeAndValidateDomain(extracted);
@@ -921,7 +943,9 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
       });
     }
 
-    // Empty, non-string, and malformed inputs
+    // Empty, non-string, malformed, prototype-pollution, and over-nested inputs
+    const protoPolluted = JSON.parse('{"__proto__":{"domain":"evil.example.com"}}');
+    const deepNested = { params: { data: { request: { arguments: { input: { domain: "too-deep.example.com" } } } } } };
     for (const badPayload of [
       {},
       { domain: "" },
@@ -931,15 +955,20 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
       { domain: "<>" },
       { domain: 12345 },
       { url: null },
-      { website: ["example.com"] },
+      { website: [] },
+      { website: [12345] },
       null,
-      ["example.com"],
+      [],
+      protoPolluted,
+      { constructor: { domain: "evil.example.com" } },
+      { prototype: { url: "https://evil.example.com" } },
+      deepNested,
     ]) {
       const extracted = extractDomainInput(badPayload);
       expect(normalizeAndValidateDomain(extracted).ok, `Expected ${JSON.stringify(badPayload)} to fail`).toBe(false);
     }
 
-    // SSRF attempts via alias keys, priority-conflict objects, and markdown wrappers must all be blocked
+    // SSRF attempts via alias keys, nested wrappers, arrays, JSON strings, and markdown wrappers must all be blocked
     for (const ssrfPayload of [
       { url: "http://127.0.0.1" },
       { website: "http://169.254.169.254/latest/meta-data/" },
@@ -952,6 +981,11 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
       { url: "[safe](http://127.0.0.1)" },
       { url: "<http://169.254.169.254>" },
       { url: "`localhost`" },
+      { store_url: "http://127.0.0.1" },
+      { merchant_url: "http://169.254.169.254/latest/meta-data/" },
+      { params: { origin: "http://10.0.0.1" } },
+      { data: { site_url: ["http://localhost"] } },
+      { input: JSON.stringify({ url: "http://127.0.0.1" }) },
     ]) {
       const extracted = extractDomainInput(ssrfPayload);
       expect(normalizeAndValidateDomain(extracted).ok, `Expected SSRF ${JSON.stringify(ssrfPayload)} to be blocked`).toBe(false);
@@ -967,6 +1001,13 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     ["target alias wrapped in markdown link", { target: "[MCP Target](https://mcp-target.io/docs)" }],
     ["endpoint alias wrapped in backticks", { endpoint: "`https://mcp-target.io/api`" }],
     ["JSON-stringified arguments", JSON.stringify({ url: "https://mcp-target.io/pricing" })],
+    ["double-stringified JSON arguments", JSON.stringify(JSON.stringify({ store_url: "https://mcp-target.io" }))],
+    ["JSON-encoded bare string arguments", JSON.stringify("mcp-target.io")],
+    ["array-wrapped string arguments", ["mcp-target.io"]],
+    ["nested params wrapper in arguments", { params: { merchant_url: "https://mcp-target.io/shop" } }],
+    ["nested data wrapper with markdown URL", { data: { site_url: "[MCP Target](<https://mcp-target.io/docs>)" } }],
+    ["store_url alias", { store_url: "https://mcp-target.io" }],
+    ["query alias", { query: "mcp-target.io" }],
   ])("accepts %s in global POST /mcp audit_domain_agent_readiness", async (_label, argsPayload) => {
     const res = await invokeWorker(
       new Request("https://agentready.pistacks.com/mcp", {
@@ -1037,7 +1078,59 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
       const body = (await res.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
       expect(body.result.isError).toBe(true);
       expect(body.result.content[0].text).toContain(expectedText);
+      expect(body.result.content[0].text).toContain('{"name":"audit_domain_agent_readiness","arguments":{"domain":"example.com"}}');
+      expect(body.result.content[0].text).toContain("https://agentready.pistacks.com");
+      expect(body.result.content[0].text).toContain(env.POLAR_CHECKOUT_URL);
     }
+  });
+
+  it("omits Polar checkout URL in MCP responses when POLAR_CHECKOUT_URL is not configured", async () => {
+    const noPolarEnv = { ...env, POLAR_CHECKOUT_URL: "" as Env["POLAR_CHECKOUT_URL"] };
+    const ctx = createExecutionContext();
+    const errRes = await handleWorkerRequest(
+      new Request("https://agentready.pistacks.com/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 24,
+          method: "tools/call",
+          params: { name: "audit_domain_agent_readiness", arguments: {} },
+        }),
+      }),
+      noPolarEnv,
+      ctx,
+      { externalFetcher: mcpMockFetch },
+    );
+    await waitOnExecutionContext(ctx);
+    const errBody = (await errRes.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(errBody.result.isError).toBe(true);
+    expect(errBody.result.content[0].text).toContain("https://agentready.pistacks.com");
+    expect(errBody.result.content[0].text).not.toContain("buy.polar.sh");
+
+    const ctx2 = createExecutionContext();
+    const okRes = await handleWorkerRequest(
+      new Request("https://agentready.pistacks.com/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 25,
+          method: "tools/call",
+          params: { name: "audit_domain_agent_readiness", input: { origin: "https://mcp-target.io" } },
+        }),
+      }),
+      noPolarEnv,
+      ctx2,
+      { externalFetcher: mcpMockFetch },
+    );
+    await waitOnExecutionContext(ctx2);
+    const okBody = (await okRes.json()) as {
+      result: { structuredContent: { domain: string; proUpgrade: { checkoutUrl?: string; pricingUrl?: string } } };
+    };
+    expect(okBody.result.structuredContent.domain).toBe("mcp-target.io");
+    expect(okBody.result.structuredContent.proUpgrade.checkoutUrl).toBeUndefined();
+    expect(okBody.result.structuredContent.proUpgrade.pricingUrl).toBe("https://agentready.pistacks.com/pricing#upgrade-pro");
   });
 
   it("accepts alias keys on REST POST /api/v1/audit while blocking SSRF via alias keys", async () => {
@@ -1317,12 +1410,58 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     expect(response.headers.get("access-control-allow-methods")?.split(/,\s*/)).toContain("HEAD");
   });
 
-  it("serves /llms.txt, /.well-known/mcp.json, /robots.txt, and /openapi.json with CORS and valid schemas", async () => {
+  it("serves /llms.txt, /.well-known/mcp/server-card.json, /.well-known/mcp.json, /robots.txt, and /openapi.json with CORS and valid schemas", async () => {
     const llms = await SELF.fetch("https://agentready.pistacks.com/llms.txt");
     expect(llms.status).toBe(200);
     expect(llms.headers.get("content-type")).toContain("text/markdown");
     expect(llms.headers.get("access-control-allow-origin")).toBe("*");
-    expect((await llms.text()).startsWith("# AgentReady")).toBe(true);
+    const llmsText = await llms.text();
+    expect(llmsText.startsWith("# AgentReady")).toBe(true);
+    expect(llmsText).toContain("https://agentready.pistacks.com/mcp");
+    expect(llmsText).toContain("https://agentready.pistacks.com/.well-known/mcp/server-card.json");
+    expect(llmsText).toContain("audit_domain_agent_readiness");
+    expect(llmsText).toContain("compile_verified_llms_txt");
+    expect(llmsText).toContain(env.POLAR_CHECKOUT_URL);
+
+    const card = await SELF.fetch("https://agentready.pistacks.com/.well-known/mcp/server-card.json");
+    expect(card.status).toBe(200);
+    expect(card.headers.get("content-type")).toContain("application/json");
+    expect(card.headers.get("access-control-allow-origin")).toBe("*");
+    const cardJson = (await card.json()) as {
+      serverInfo: { name: string; title: string; version: string; websiteUrl: string };
+      mcpEndpoint: string;
+      transport: { type: string; endpoint: string };
+      pricing?: { proPlan: string; checkoutUrl: string };
+      tools: Array<{ name: string }>;
+    };
+    expect(cardJson.serverInfo.name).toBe("io.github.nsangwan/agentready");
+    expect(cardJson.serverInfo.websiteUrl).toBe("https://agentready.pistacks.com");
+    expect(cardJson.mcpEndpoint).toBe("https://agentready.pistacks.com/mcp");
+    expect(cardJson.transport).toEqual({
+      type: "streamable-http",
+      endpoint: "https://agentready.pistacks.com/mcp",
+    });
+    expect(cardJson.pricing?.checkoutUrl).toBe(env.POLAR_CHECKOUT_URL);
+    expect(cardJson.tools.map((t) => t.name)).toEqual([
+      "audit_domain_agent_readiness",
+      "compile_verified_llms_txt",
+    ]);
+
+    const cardHead = await SELF.fetch("https://agentready.pistacks.com/.well-known/mcp/server-card.json", {
+      method: "HEAD",
+    });
+    expect(cardHead.status).toBe(200);
+    expect(await cardHead.text()).toBe("");
+
+    const noPolarCtx = createExecutionContext();
+    const cardNoPolar = await handleWorkerRequest(
+      new Request("https://agentready.pistacks.com/.well-known/mcp/server-card.json"),
+      { ...env, POLAR_CHECKOUT_URL: "" as Env["POLAR_CHECKOUT_URL"] },
+      noPolarCtx,
+    );
+    await waitOnExecutionContext(noPolarCtx);
+    const cardNoPolarJson = (await cardNoPolar.json()) as { pricing?: unknown };
+    expect(cardNoPolarJson.pricing).toBeUndefined();
 
     const mcp = await SELF.fetch("https://agentready.pistacks.com/.well-known/mcp.json");
     expect(mcp.status).toBe(200);

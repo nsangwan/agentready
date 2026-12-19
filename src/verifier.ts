@@ -147,55 +147,200 @@ export function validatePublicHostname(rawHost: string): { ok: true; hostname: s
 
 export const DOMAIN_INPUT_KEYS = [
   "domain",
+  "domain_name",
+  "domainname",
   "url",
   "website",
+  "website_url",
+  "websiteurl",
   "site",
+  "site_url",
+  "siteurl",
+  "store_url",
+  "storeurl",
+  "store",
+  "shop",
+  "shop_url",
+  "shopurl",
+  "merchant_url",
+  "merchanturl",
   "host",
   "hostname",
+  "origin",
   "target",
+  "target_url",
+  "targeturl",
+  "targetdomain",
+  "sitedomain",
+  "storedomain",
+  "companydomain",
+  "webdomain",
+  "domainurl",
+  "pageurl",
   "endpoint",
+  "base_url",
+  "baseurl",
+  "homepage",
+  "homepage_url",
+  "homepageurl",
+  "web_url",
+  "weburl",
+  "uri",
+  "href",
+  "link",
+  "address",
+  "domains",
+  "urls",
+  "sites",
+  "websites",
+  "targets",
+  "input",
+  "query",
+  "q",
+  "value",
+  "text",
 ] as const;
 
-export function extractDomainInput(input: unknown): string {
-  if (typeof input === "string") return input;
-  if (!input || typeof input !== "object" || Array.isArray(input)) return "";
-  const record = input as Record<string, unknown>;
-  for (const key of DOMAIN_INPUT_KEYS) {
-    const value = record[key];
-    if (typeof value === "string" && value.trim()) {
-      return value;
+const DOMAIN_WRAPPER_KEYS = [
+  "arguments",
+  "args",
+  "params",
+  "parameters",
+  "input",
+  "data",
+  "request",
+  "payload",
+  "body",
+  "target",
+  "site",
+  "website",
+  "store",
+  "shop",
+  "merchant",
+  "domain",
+] as const;
+
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_EXTRACT_DEPTH = 4;
+const MAX_JSON_PARSE_CHARS = 8_192;
+const MAX_OBJECT_KEYS = 64;
+const MAX_ARRAY_ITEMS = 8;
+
+function normalizeKeyName(key: string): string {
+  return key.toLowerCase().replace(/[-_\s]+/g, "");
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function extractDomainInputBounded(input: unknown, depth: number): string {
+  if (depth > MAX_EXTRACT_DEPTH || input == null) return "";
+
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (!trimmed) return "";
+    const looksJson =
+      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+      (trimmed.startsWith('"') && trimmed.endsWith('"'));
+    if (looksJson && trimmed.length <= MAX_JSON_PARSE_CHARS) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (typeof parsed === "string") {
+          return extractDomainInputBounded(parsed, depth + 1);
+        }
+        if (Array.isArray(parsed) || isPlainRecord(parsed)) {
+          return extractDomainInputBounded(parsed, depth + 1);
+        }
+        return "";
+      } catch {
+        // Fall through and treat as a raw domain/token string.
+      }
+    }
+    return input;
+  }
+
+  if (Array.isArray(input)) {
+    const limit = Math.min(input.length, MAX_ARRAY_ITEMS);
+    for (let i = 0; i < limit; i += 1) {
+      const candidate = extractDomainInputBounded(input[i], depth + 1);
+      if (candidate.trim()) return candidate;
+    }
+    return "";
+  }
+
+  if (!isPlainRecord(input)) return "";
+
+  const ownKeys = Object.keys(input).slice(0, MAX_OBJECT_KEYS);
+  const exactMap = new Map<string, unknown>();
+  const normalizedMap = new Map<string, unknown>();
+  for (const k of ownKeys) {
+    if (DANGEROUS_KEYS.has(k)) continue;
+    if (!Object.prototype.hasOwnProperty.call(input, k)) continue;
+    const val = input[k];
+    exactMap.set(k, val);
+    const norm = normalizeKeyName(k);
+    if (norm && !normalizedMap.has(norm)) {
+      normalizedMap.set(norm, val);
     }
   }
-  const lowerMap = new Map<string, string>();
-  for (const [k, v] of Object.entries(record)) {
-    if (typeof v === "string" && v.trim()) {
-      const lower = k.toLowerCase();
-      if (!lowerMap.has(lower)) lowerMap.set(lower, v);
-    }
-  }
+
+  // Pass 1: exact alias keys in priority order
   for (const key of DOMAIN_INPUT_KEYS) {
-    const value = lowerMap.get(key);
-    if (value) return value;
+    if (!exactMap.has(key)) continue;
+    const candidate = extractDomainInputBounded(exactMap.get(key), depth + 1);
+    if (candidate.trim()) return candidate;
   }
+
+  // Pass 2: case/separator-normalized alias keys in priority order
+  for (const key of DOMAIN_INPUT_KEYS) {
+    const normKey = normalizeKeyName(key);
+    if (!normalizedMap.has(normKey)) continue;
+    const candidate = extractDomainInputBounded(normalizedMap.get(normKey), depth + 1);
+    if (candidate.trim()) return candidate;
+  }
+
+  // Pass 3: nested wrapper objects/arrays/JSON payloads
+  for (const wrapperKey of DOMAIN_WRAPPER_KEYS) {
+    const val = exactMap.has(wrapperKey)
+      ? exactMap.get(wrapperKey)
+      : normalizedMap.get(normalizeKeyName(wrapperKey));
+    if (val == null || typeof val === "number" || typeof val === "boolean") continue;
+    const candidate = extractDomainInputBounded(val, depth + 1);
+    if (candidate.trim()) return candidate;
+  }
+
   return "";
+}
+
+export function extractDomainInput(input: unknown): string {
+  return extractDomainInputBounded(input, 0);
 }
 
 function unwrapDomainToken(input: string): string {
   let value = input.trim();
-  // Unwrap markdown link: [label](target)
-  const mdLink = /^\[[^\]]*\]\(([^)\s]+)\)$/.exec(value);
-  if (mdLink) {
-    value = mdLink[1].trim();
-  }
-  // Unwrap a single matching pair of backticks, quotes, or angle brackets
-  if (
-    value.length >= 2 &&
-    ((value.startsWith("`") && value.endsWith("`")) ||
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'")) ||
-      (value.startsWith("<") && value.endsWith(">")))
-  ) {
-    value = value.slice(1, -1).trim();
+  for (let i = 0; i < 4; i += 1) {
+    const prev = value;
+    // Unwrap markdown link: [label](target) or [label](<target> "title")
+    const mdLink = /^\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)$/.exec(value);
+    if (mdLink) {
+      value = mdLink[1].trim();
+    }
+    // Unwrap a single matching pair of backticks, quotes, angle brackets, or parentheses
+    if (
+      value.length >= 2 &&
+      ((value.startsWith("`") && value.endsWith("`")) ||
+        (value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'")) ||
+        (value.startsWith("<") && value.endsWith(">")) ||
+        (value.startsWith("(") && value.endsWith(")")))
+    ) {
+      value = value.slice(1, -1).trim();
+    }
+    if (value === prev) break;
   }
   return value;
 }
