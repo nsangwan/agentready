@@ -329,12 +329,14 @@ function unwrapDomainToken(input: string): string {
     if (mdLink) {
       value = mdLink[1].trim();
     }
-    // Unwrap a single matching pair of backticks, quotes, angle brackets, or parentheses
+    // Unwrap a single matching pair of backticks, straight/curly quotes, angle brackets, or parentheses
     if (
       value.length >= 2 &&
       ((value.startsWith("`") && value.endsWith("`")) ||
         (value.startsWith('"') && value.endsWith('"')) ||
         (value.startsWith("'") && value.endsWith("'")) ||
+        (value.startsWith("\u201c") && value.endsWith("\u201d")) ||
+        (value.startsWith("\u2018") && value.endsWith("\u2019")) ||
         (value.startsWith("<") && value.endsWith(">")) ||
         (value.startsWith("(") && value.endsWith(")")))
     ) {
@@ -364,10 +366,14 @@ export function normalizeAndValidateDomain(
   }
 
   let candidate = trimmed;
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
-    if (!/^https?:\/\//i.test(trimmed)) {
-      return { ok: false, error: "Only public HTTP/HTTPS domains are supported." };
-    }
+  if (/^https?:\/\//i.test(trimmed)) {
+    candidate = trimmed;
+  } else if (/^\/\/[^/\s]/.test(trimmed)) {
+    candidate = `https:${trimmed}`;
+  } else if (/^[a-zA-Z0-9.-]+:\d{1,5}(?:[/?#]|$)/.test(trimmed)) {
+    candidate = `https://${trimmed}`;
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return { ok: false, error: "Only public HTTP/HTTPS domains are supported." };
   } else {
     candidate = `https://${trimmed}`;
   }

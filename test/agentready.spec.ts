@@ -1133,6 +1133,154 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     expect(okBody.result.structuredContent.proUpgrade.pricingUrl).toBe("https://agentready.pistacks.com/pricing#upgrade-pro");
   });
 
+  it("strips default ports (:80, :443), quotes, whitespace, paths/queries/fragments, and protocol-relative prefixes while preserving strict SSRF blocking", () => {
+    for (const [payload, expected] of [
+      [{ domain: "example.com:443" }, "example.com"],
+      [{ url: "example.com:80/docs?ref=agent#top" }, "example.com"],
+      [{ site: "https://example.com:443/pricing?plan=pro#cta" }, "example.com"],
+      [{ website: "http://example.com:80/" }, "example.com"],
+      [{ host: '  "example.com:443/"  ' }, "example.com"],
+      [{ hostname: "  'https://example.com:443/about?x=1#y'  " }, "example.com"],
+      [{ target: "\u201chttps://example.com/docs\u201d" }, "example.com"],
+      [{ input: "//example.com/llms.txt?v=1" }, "example.com"],
+      [{ input: { params: { data: { url: "  https://nested.example.com:443/api#v1  " } } } }, "nested.example.com"],
+    ] as const) {
+      const extracted = extractDomainInput(payload);
+      expect(normalizeAndValidateDomain(extracted), `Expected ${JSON.stringify(payload)} to normalize`).toEqual({
+        ok: true,
+        domain: expected,
+        originUrl: `https://${expected}`,
+      });
+    }
+
+    // Strict SSRF preservation across default ports, protocol-relative URLs, IPv6, and .local/.internal
+    for (const ssrfPayload of [
+      { domain: "localhost" },
+      { domain: "localhost:80" },
+      { url: "localhost:443/admin" },
+      { site: "127.0.0.1" },
+      { website: "127.0.0.1:80" },
+      { host: "169.254.169.254" },
+      { hostname: "http://169.254.169.254:80/latest/meta-data/" },
+      { target: "10.0.0.1" },
+      { input: "10.0.0.1:443" },
+      { domain: "::1" },
+      { url: "[::1]:443" },
+      { site: "service.internal" },
+      { website: "service.internal:80" },
+      { host: "printer.local:443" },
+      { target: "//127.0.0.1/secret" },
+      { url: "ftp://example.com" },
+      { url: "javascript:alert(1)" },
+      { url: "file:///etc/passwd" },
+    ]) {
+      const extracted = extractDomainInput(ssrfPayload);
+      expect(normalizeAndValidateDomain(extracted).ok, `Expected SSRF ${JSON.stringify(ssrfPayload)} to be blocked`).toBe(false);
+    }
+  });
+
+  it("returns structured repairHint, minimalValidExample, and Polar + Wise B2B upgrade URLs on audit_blocked and -32602", async () => {
+    // 1. Prototype-polluted JSON-stringified arguments on POST /mcp -> audit_blocked with structuredContent
+    const protoRes = await invokeWorker(
+      new Request("https://agentready.pistacks.com/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 26,
+          method: "tools/call",
+          params: {
+            name: "audit_domain_agent_readiness",
+            arguments: '{"__proto__":{"domain":"evil.example.com"},"constructor":{"url":"https://evil.example.com"},"prototype":{"site":"evil.example.com"}}',
+          },
+        }),
+      }),
+      { externalFetcher: mcpMockFetch },
+    );
+    expect(protoRes.status).toBe(200);
+    const protoBody = (await protoRes.json()) as {
+      result: {
+        isError: boolean;
+        content: Array<{ text: string }>;
+        structuredContent: {
+          ok: boolean;
+          code: string;
+          repairHint: string;
+          minimalValidExample: { domain: string };
+          polarCheckoutUrl?: string;
+          wiseB2bUrl: string;
+          wiseB2bInvoiceUrl: string;
+          upgrade: { polarCheckoutUrl?: string; wiseB2bUrl: string; wiseB2bInvoiceUrl: string };
+        };
+      };
+    };
+    expect(protoBody.result.isError).toBe(true);
+    expect(protoBody.result.structuredContent.ok).toBe(false);
+    expect(protoBody.result.structuredContent.code).toBe("audit_blocked");
+    expect(protoBody.result.structuredContent.repairHint).toContain("arguments.domain");
+    expect(protoBody.result.structuredContent.minimalValidExample).toEqual({ domain: "example.com" });
+    expect(protoBody.result.structuredContent.polarCheckoutUrl).toBe(env.POLAR_CHECKOUT_URL);
+    expect(protoBody.result.structuredContent.wiseB2bUrl).toBe("https://agentready.pistacks.com/b2b-agency-api");
+    expect(protoBody.result.structuredContent.wiseB2bInvoiceUrl).toBe("https://agentready.pistacks.com/api/v1/lead");
+    expect(protoBody.result.structuredContent.upgrade.polarCheckoutUrl).toBe(env.POLAR_CHECKOUT_URL);
+    expect(protoBody.result.structuredContent.upgrade.wiseB2bUrl).toBe("https://agentready.pistacks.com/b2b-agency-api");
+    expect(protoBody.result.content[0].text).toContain("Wise B2B invoice");
+
+    // 2. Private IP on POST /mcp/:domain -> JSON-RPC -32602 with structured error.data
+    const bridgeRes = await invokeWorker(
+      new Request("https://agentready.pistacks.com/mcp/127.0.0.1", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 27, method: "initialize" }),
+      }),
+      { externalFetcher: mcpMockFetch },
+    );
+    expect(bridgeRes.status).toBe(400);
+    const bridgeBody = (await bridgeRes.json()) as {
+      error: {
+        code: number;
+        message: string;
+        data: {
+          ok: boolean;
+          code: string;
+          repairHint: string;
+          minimalValidExample: { domain: string };
+          polarCheckoutUrl?: string;
+          wiseB2bUrl: string;
+          wiseB2bInvoiceUrl: string;
+        };
+      };
+    };
+    expect(bridgeBody.error.code).toBe(-32602);
+    expect(bridgeBody.error.message).toContain("SSRF protection");
+    expect(bridgeBody.error.data.ok).toBe(false);
+    expect(bridgeBody.error.data.code).toBe("audit_blocked");
+    expect(bridgeBody.error.data.repairHint).toContain("arguments.domain");
+    expect(bridgeBody.error.data.minimalValidExample).toEqual({ domain: "example.com" });
+    expect(bridgeBody.error.data.polarCheckoutUrl).toBe(env.POLAR_CHECKOUT_URL);
+    expect(bridgeBody.error.data.wiseB2bUrl).toBe("https://agentready.pistacks.com/b2b-agency-api");
+    expect(bridgeBody.error.data.wiseB2bInvoiceUrl).toBe("https://agentready.pistacks.com/api/v1/lead");
+
+    // 3. Default port in live POST /mcp tool call succeeds
+    const portRes = await invokeWorker(
+      new Request("https://agentready.pistacks.com/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 28,
+          method: "tools/call",
+          params: { name: "audit_domain_agent_readiness", arguments: { input: "  mcp-target.io:443/docs?x=1#top  " } },
+        }),
+      }),
+      { externalFetcher: mcpMockFetch },
+    );
+    expect(portRes.status).toBe(200);
+    const portBody = (await portRes.json()) as { result: { isError?: boolean; structuredContent?: { domain: string } } };
+    expect(portBody.result.isError).toBeUndefined();
+    expect(portBody.result.structuredContent?.domain).toBe("mcp-target.io");
+  });
+
   it("accepts alias keys on REST POST /api/v1/audit while blocking SSRF via alias keys", async () => {
     const okRes = await invokeWorker(
       new Request("https://agentready.pistacks.com/api/v1/audit", {

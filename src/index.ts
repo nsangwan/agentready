@@ -62,6 +62,48 @@ function proUpgrade(domain: string, appOrigin: string, livePolarCheckoutUrl: str
   };
 }
 
+function buildMcpErrorDetails(
+  toolName: "audit_domain_agent_readiness" | "compile_verified_llms_txt",
+  error: string,
+  appOrigin: string,
+  livePolarCheckoutUrl: string | null,
+  code: string = "audit_blocked",
+) {
+  const minimalValidExample = { domain: "example.com" };
+  const repairHint =
+    `Pass a public registered domain (no private IPs, localhost, .local/.internal hosts, or non-standard ports) in arguments.domain, e.g. ${JSON.stringify(minimalValidExample)} (aliases like url, site, website, host, hostname, target, or input are also accepted).`;
+  const wiseB2bUrl = `${appOrigin}/b2b-agency-api`;
+  const wiseB2bInvoiceUrl = `${appOrigin}/api/v1/lead`;
+  const pricingUrl = `${appOrigin}/pricing#upgrade-pro`;
+  const upgrade: Record<string, string> = {
+    plan: "AgentReady Pro ($99/mo)",
+    pricingUrl,
+    wiseB2bUrl,
+    wiseB2bInvoiceUrl,
+  };
+  if (livePolarCheckoutUrl) {
+    upgrade.polarCheckoutUrl = livePolarCheckoutUrl;
+  }
+  return {
+    ok: false as const,
+    code,
+    tool: toolName,
+    error,
+    repairHint,
+    minimalValidExample,
+    exampleParams: {
+      name: toolName,
+      arguments: minimalValidExample,
+    },
+    docsUrl: `${appOrigin}/docs`,
+    workbenchUrl: appOrigin,
+    ...(livePolarCheckoutUrl ? { polarCheckoutUrl: livePolarCheckoutUrl } : {}),
+    wiseB2bUrl,
+    wiseB2bInvoiceUrl,
+    upgrade,
+  };
+}
+
 function formatMcpToolError(
   prefix: string,
   toolName: "audit_domain_agent_readiness" | "compile_verified_llms_txt",
@@ -69,18 +111,18 @@ function formatMcpToolError(
   appOrigin: string,
   livePolarCheckoutUrl: string | null,
 ): string {
-  const example = JSON.stringify({
-    name: toolName,
-    arguments: { domain: "example.com" },
-  });
+  const details = buildMcpErrorDetails(toolName, error, appOrigin, livePolarCheckoutUrl);
+  const example = JSON.stringify(details.exampleParams);
   const parts = [
     `${prefix}: ${error}`,
+    `Repair hint: ${details.repairHint}`,
     `Example valid params: ${example}.`,
     `Workbench & docs: ${appOrigin}`,
   ];
   if (livePolarCheckoutUrl) {
     parts.push(`AgentReady Pro ($99/mo): ${livePolarCheckoutUrl}`);
   }
+  parts.push(`Wise B2B invoice (USD/EUR/GBP/CAD): ${details.wiseB2bUrl} (API: POST ${details.wiseB2bInvoiceUrl})`);
   return parts.join(" ");
 }
 
@@ -790,6 +832,13 @@ async function handleGlobalMcpMessage(
   overrideFetcher?: typeof fetch,
 ): Promise<Record<string, unknown> | null> {
   const telemetryFetcher = overrideFetcher ?? fetch;
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+    return {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid JSON-RPC 2.0 request." },
+    };
+  }
   const hasId = Object.prototype.hasOwnProperty.call(msg, "id");
   if (!hasId) {
     return null; // JSON-RPC notification
@@ -866,6 +915,13 @@ async function handleGlobalMcpMessage(
           message: `MCP audit failed: ${res.error}`,
           fetcher: telemetryFetcher,
         });
+        const errorDetails = buildMcpErrorDetails(
+          "audit_domain_agent_readiness",
+          res.error,
+          appOrigin,
+          livePolarCheckoutUrl,
+          "audit_blocked",
+        );
         return {
           jsonrpc: "2.0",
           id,
@@ -883,6 +939,7 @@ async function handleGlobalMcpMessage(
                 ),
               },
             ],
+            structuredContent: errorDetails,
           },
         };
       }
@@ -929,6 +986,13 @@ async function handleGlobalMcpMessage(
           extraTags: { code: res.code },
           fetcher: telemetryFetcher,
         });
+        const errorDetails = buildMcpErrorDetails(
+          "compile_verified_llms_txt",
+          res.error,
+          appOrigin,
+          livePolarCheckoutUrl,
+          res.code,
+        );
         return {
           jsonrpc: "2.0",
           id,
@@ -946,6 +1010,7 @@ async function handleGlobalMcpMessage(
                 ),
               },
             ],
+            structuredContent: errorDetails,
           },
         };
       }
@@ -991,6 +1056,13 @@ async function handleDomainMcpMessage(
   ctx: ExecutionContext,
   fetcher: typeof fetch,
 ): Promise<Record<string, unknown> | null> {
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+    return {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid JSON-RPC 2.0 request." },
+    };
+  }
   const hasId = Object.prototype.hasOwnProperty.call(msg, "id");
   if (!hasId) return null;
   const id = msg.id ?? null;
@@ -1297,11 +1369,31 @@ async function routeRequest(
 
     // 3. Per-Domain Hosted Streamable HTTP MCP Bridge (/mcp/:domain)
     if (path.startsWith("/mcp/")) {
-      const rawDom = decodeURIComponent(path.slice("/mcp/".length));
+      let rawDom = "";
+      try {
+        rawDom = decodeURIComponent(path.slice("/mcp/".length));
+      } catch {
+        rawDom = "";
+      }
       const validated = normalizeAndValidateDomain(rawDom);
       if (!validated.ok) {
+        const errorDetails = buildMcpErrorDetails(
+          "audit_domain_agent_readiness",
+          validated.error,
+          appOrigin,
+          livePolarCheckoutUrl,
+          "audit_blocked",
+        );
         return jsonResponse(
-          { jsonrpc: "2.0", id: null, error: { code: -32602, message: validated.error } },
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32602,
+              message: validated.error,
+              data: errorDetails,
+            },
+          },
           400,
         );
       }
