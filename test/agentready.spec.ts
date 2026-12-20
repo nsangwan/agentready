@@ -20,6 +20,12 @@ import {
   normalizeAndValidateDomain,
 } from "../src/verifier";
 
+it.each(["/health", "/healthz"])("reports Worker health at %s", async (path) => {
+  const response = await SELF.fetch(`https://agentready.pistacks.com${path}`);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ ok: true, service: "agentready", status: "healthy" });
+});
+
 describe("Domain migration", () => {
   it("publishes the canonical MCP Registry entry", () => {
     expect(registry.version).toBe("1.0.2");

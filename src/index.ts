@@ -1242,7 +1242,7 @@ async function routeRequest(
 
   try {
     // 1. Static / Self-Agent-Readiness Discovery Endpoints
-    if (method === "GET" && path === "/healthz") {
+    if (method === "GET" && (path === "/health" || path === "/healthz")) {
       return jsonResponse({ ok: true, service: "agentready", status: "healthy" });
     }
 
