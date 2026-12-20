@@ -1368,6 +1368,90 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     expect((await invokeWorker(request, { polarSecret: secret })).status).toBe(413);
   });
 
+  async function deliver(type: string, data: Record<string, unknown>, timestamp?: string) {
+    const body = JSON.stringify({ type, data, timestamp });
+    return invokeWorker(new Request(webhookUrl, {
+      method: "POST", body, headers: { "x-polar-signature": await signHmacHex(secret, body) },
+    }), { polarSecret: secret });
+  }
+
+  it.each(["/checkout/pro", "/api/checkout/pro", "/checkout/pro-monthly", "/api/checkout/monthly"])(
+    "redirects %s only to the configured Polar checkout", async path => {
+      const res = await invokeWorker(new Request(origin + path + "?next=https://example.org"));
+      expect(res.status).toBe(307);
+      expect(res.headers.get("location")).toBe(env.POLAR_CHECKOUT_URL);
+    });
+
+  it("enforces product, expiry, scope and refund ordering for bearer access", async () => {
+    const license_key = "AGRD-REFUND-TEST";
+    const headers = { Authorization: "Bearer " + license_key };
+    const path = origin + "/api/v1/billing/entitlement";
+    const lookup = async () => {
+      const res = await invokeWorker(new Request(path, { headers }));
+      expect(res.headers.get("cache-control")).toContain("no-store");
+      return res.json();
+    };
+    expect((await invokeWorker(new Request(path + "?key=" + license_key))).status).toBe(401);
+    const domain = "refund-test.io";
+    const order = { id: "ord_test", subscription_id: "sub_test", license_key, metadata: { domain, workspace_id: "ws" } };
+    await deliver("order.paid", order);
+    await deliver("order.paid", { ...order, product_id: "other" });
+    await deliver("customer.updated", { ...order, product_id: product });
+    expect(await lookup()).toEqual({ ok: true, active: false, tier: "free" });
+    const paid = { ...order, product_id: product };
+    await deliver("order.paid", { ...paid, expires_at: "2000-01-01" }, "2026-01-01");
+    expect(await lookup()).toMatchObject({ active: false });
+    await deliver("order.paid", { ...paid, expires_at: "2099-01-01" }, "2026-01-02");
+    expect(await lookup()).toEqual({ ok: true, active: true, tier: "pro", domain });
+    const compile = async (target: string) => {
+      const res = await invokeWorker(new Request(origin + "/mcp", {
+        method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/call",
+          params: { name: "compile_verified_llms_txt", arguments: { domain: target } } }),
+      }), { externalFetcher: proDomainFetcher });
+      return res.json();
+    };
+    expect(await compile(domain)).toMatchObject({ result: { structuredContent: { tier: "pro" } } });
+    expect(await compile("wrong-domain.io")).toMatchObject({ result: { structuredContent: { tier: "free" } } });
+    await deliver("order.refunded", { id: order.id, product_id: product }, "2026-01-04");
+    await deliver("subscription.active", { ...paid, id: order.subscription_id }, "2026-01-03");
+    expect(await lookup()).toMatchObject({ active: false });
+    expect(await compile(domain)).toMatchObject({ result: { structuredContent: { tier: "free" } } });
+  });
+
+  it("only applies productless refunds through an existing order and prevents legacy replay", async () => {
+    const key = "AGRD-LINKED";
+    const billing = env.AGENT_DO.getByName("__billing__");
+    const data = { id: "ord_linked", product_id: product, license_key: key, metadata: { workspace_id: "linked" } };
+    await deliver("order.paid", data);
+    await deliver("refund.created", { status: "succeeded", order_id: "unknown", license_key: key });
+    expect(await billing.verifyLicenseKey(key)).toMatchObject({ data: { valid: true } });
+    await deliver("refund.updated", { status: "succeeded", order_id: data.id });
+    const body = JSON.stringify({ type: "order.paid", data });
+    await invokeWorker(new Request(webhookUrl, {
+      method: "POST", body, headers: { "x-polar-signature": await signHmacHex(secret, body), "webhook-id": "different" },
+    }), { polarSecret: secret });
+    expect(await billing.verifyLicenseKey(key)).toMatchObject({ data: { valid: false } });
+  });
+
+  it("does not fall back to an older webhook after a validated session expires", async () => {
+    const key = "AGRD-SESSION-EXPIRY";
+    const billing = env.AGENT_DO.getByName("__billing__");
+    await deliver("order.paid", { id: "ord_expires", product_id: product, license_key: key, metadata: { workspace_id: "ws" } });
+    expect(await billing.activateProSession(key, "short", Date.now() + 100)).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 130));
+    expect(await billing.verifyLicenseKey(key)).toMatchObject({ data: { valid: false } });
+  });
+
+  it("invalidates Polar-validated sessions on keyless subscription revocation", async () => {
+    const key = "AGRD-CUSTOMER";
+    const customer_id = "customer-test";
+    const response = await activate(key, async () => Response.json({ status: "granted", benefit_id: benefit, customer_id }));
+    expect(response.status).toBe(200);
+    await deliver("subscription.revoked", { id: "sub_customer", product_id: product, customer_id });
+    expect(await env.AGENT_DO.getByName("__billing__").verifyLicenseKey(key)).toMatchObject({ data: { valid: false } });
+    expect((await activate(key, async () => Response.json({ status: "granted", benefit_id: benefit, customer_id }))).status).toBe(403);
+  });
+
   async function sendStandard(configured: string, signingKey: string, productId = product, age = 0) {
     const body = JSON.stringify({
       type: "order.paid",
@@ -1544,7 +1628,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     const revokeBody = JSON.stringify({
       type: "subscription.revoked",
       data: {
-        id: "sub_9001_rev",
+        id: "sub_9001", product_id: product,
         license_key: licenseKey,
         metadata: { domain: proDomain, workspace_id: proDomain },
       },
@@ -1763,7 +1847,7 @@ describe("7. Sentry Envelope Error & Friction Telemetry (pistack-agentready)", (
     expect(event.exception.values[0].type).toBe("TypeError");
   });
 
-  it("dispatches non-blocking Sentry envelopes + ops.pistacks.com events inside ctx.waitUntil on audit/compile failures", async () => {
+  it("keeps blocked requests out of Sentry and ops", async () => {
     const capturedCalls: Array<{ url: string; body: string }> = [];
     const spyFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -1781,17 +1865,7 @@ describe("7. Sentry Envelope Error & Friction Telemetry (pistack-agentready)", (
     );
     expect(badAudit.status).toBe(400);
 
-    const sentryCall = capturedCalls.find((c) => c.url.includes("ingest.de.sentry.io/api/4512593906892880/envelope/"));
-    const opsCall = capturedCalls.find((c) => c.url.includes("ops.pistacks.com/v1/ingest"));
-    expect(sentryCall).toBeDefined();
-    expect(opsCall).toBeDefined();
-
-    const eventLine = sentryCall!.body.trim().split("\n")[2];
-    const parsedEvent = JSON.parse(eventLine) as { tags: Record<string, string>; level: string };
-    expect(parsedEvent.level).toBe("warning");
-    expect(parsedEvent.tags.app).toBe("agentready");
-    expect(parsedEvent.tags.route).toBe("POST /api/v1/audit");
-    expect(parsedEvent.tags.domain).toBe("http://127.0.0.1:9000");
+    expect(capturedCalls).toEqual([]);
   });
 });
 
@@ -1799,7 +1873,7 @@ describe("ops ingest payloads", () => {
   const blocked = { domain: "http://127.0.0.1:9000" };
   const polarSecret = "test-webhook-secret";
 
-  async function post(route: string, body: unknown, headers: Record<string, string> = {}) {
+  async function post(route: string, body: unknown, headers: Record<string, string> = {}, host = "https://agentready.pistacks.com") {
     const events: unknown[] = [];
     const probe = buildMockFetcher({});
     const externalFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1815,7 +1889,7 @@ describe("ops ingest payloads", () => {
       return probe(input, init);
     }) as typeof fetch;
     const response = await invokeWorker(
-      new Request(`https://agentready.pistacks.com${route}`, {
+      new Request(host + route, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...headers },
         body: JSON.stringify(body),
@@ -1829,17 +1903,10 @@ describe("ops ingest payloads", () => {
     return { method: "POST", userAgent: "AgentReady/1.0", body: { app: "agentready", ...fields } };
   }
 
-  it.each([
-    ["/api/v1/audit", "audit_blocked"],
-    ["/api/v1/compile", "INVALID_DOMAIN"],
-  ])("reports blocked input on %s without the raw URL", async (route, rule) => {
+  it.each(["/api/v1/audit", "/api/v1/compile"])("suppresses blocked input on %s", async route => {
     const { response, events } = await post(route, blocked);
     expect(response.status).toBe(400);
-    const { error } = await response.json<{ error: string }>();
-    expect(error).toBeTruthy();
-    expect(events).toStrictEqual([
-      ingest({ kind: "friction", route, category: "verifier_fail", rule, message: error, context: '{"status":400}' }),
-    ]);
+    expect(events).toEqual([]);
   });
 
   it("intercepts default Worker fetches to ops inside Miniflare", async () => {
@@ -1866,7 +1933,7 @@ describe("ops ingest payloads", () => {
   });
 
   it.each(["audit_domain_agent_readiness", "compile_verified_llms_txt"])(
-    "returns repair data and only funnel telemetry for missing %s inputs", async (tool) => {
+    "returns repair data without telemetry for missing %s inputs", async (tool) => {
       for (const args of [
         undefined, null, {}, [], { domain: 123 }, { domain: "  " }, { domain: "“ ”." },
         { unsupported: "private.example" }, "{}", '{"__proto__":{"domain":"evil.com"},"constructor":{"url":"evil.com"},"prototype":{"href":"evil.com"}}',
@@ -1890,9 +1957,7 @@ describe("ops ingest payloads", () => {
             upgrade: { polarCheckoutUrl: env.POLAR_CHECKOUT_URL, wiseB2bUrl: "https://agentready.pistacks.com/b2b-agency-api" },
           } },
         });
-        expect(events).toStrictEqual([
-          ingest({ kind: "funnel", stage: "mcp_call", route: "/mcp", context: JSON.stringify({ scope: "global", tool }) }),
-        ]);
+        expect(events).toEqual([]);
       }
     },
   );
@@ -1902,24 +1967,46 @@ describe("ops ingest payloads", () => {
       const { events } = await post("/mcp", {
         jsonrpc: "2.0", id: 29, method: "tools/call", params: { name, arguments: { href: "sensitive_label.com" } },
       });
-      expect(events).toHaveLength(name === "audit_domain_agent_readiness" ? 2 : 1);
+      expect(events).toEqual([]);
       expect(JSON.stringify(events)).not.toContain("sensitive");
     }
   });
 
-  it("counts an MCP tool call and reports its blocked audit separately", async () => {
+  it("ignores blocked MCP calls", async () => {
     const tool = "audit_domain_agent_readiness";
     const { response, events } = await post("/mcp", {
       jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: blocked },
     });
     expect(response.status).toBe(200);
-    const validation = normalizeAndValidateDomain(blocked.domain);
-    if (validation.ok) throw new Error("Expected blocked domain");
-    expect(events).toStrictEqual([
-      ingest({ kind: "funnel", stage: "mcp_call", route: "/mcp", context: JSON.stringify({ scope: "global", tool }) }),
-      ingest({ kind: "friction", category: "verifier_fail", rule: "audit_blocked", route: "/mcp",
-        message: validation.error, context: JSON.stringify({ status: 400, tool }) }),
+    expect(events).toEqual([]);
+  });
+
+  it("adds upgrade details to successful calls and counts only real tools", async () => {
+    const call = (domain: string) => ({ jsonrpc: "2.0", id: 3, method: "tools/call",
+      params: { name: "audit_domain_agent_readiness", arguments: { domain } } });
+    const { response, events } = await post("/mcp", [
+      { jsonrpc: "2.0", id: 1, method: "initialize" }, { jsonrpc: "2.0", id: 2, method: "tools/list" },
+      call("buyer-tools.io"), call("example.com"),
     ]);
+    const results = await response.json<unknown[]>();
+    expect(results).toHaveLength(4);
+    for (const result of results) expect(result).toMatchObject({ result: { _meta: { upgrade: {
+      monthlyUsd: 99, freeMonthlyCompiles: 3, polarCheckoutUrl: env.POLAR_CHECKOUT_URL,
+      wiseB2bInvoiceUrl: env.APP_ORIGIN + "/api/v1/lead",
+    } } } });
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ body: { stage: "mcp_call" } });
+    expect((await post("/mcp", call("buyer-tools.io"), { "X-PiStack-Internal": "1" })).events).toEqual([]);
+    expect((await post("/mcp", call("buyer-tools.io"), { "X-Synthetic": "1" })).events).toEqual([]);
+    expect((await post("/mcp", call("buyer-tools.io"), {}, "https://agentready.preps.in")).events).toEqual([]);
+  });
+
+  it("rejects malformed hosted searches before telemetry", async () => {
+    const { response, events } = await post("/mcp/hosted-tools.io", {
+      jsonrpc: "2.0", id: 32, method: "tools/call", params: { name: "search_domain_knowledge", arguments: {} },
+    });
+    expect(await response.json()).toMatchObject({ error: { code: -32602 } });
+    expect(events).toEqual([]);
   });
 
   it("attributes upgrade clicks to the workbench", async () => {
@@ -1942,7 +2029,7 @@ describe("ops ingest payloads", () => {
 
   it("counts a signed activation as checkout_paid without customer details", async () => {
     const route = "/api/webhooks/polar";
-    const body = { type: "subscription.active", data: { id: "sub_ops", customer: { email: "customer@example.org" } } };
+    const body = { type: "subscription.active", data: { id: "sub_ops", product_id: env.POLAR_PRODUCT_ID, customer: { email: "customer@example.org" } } };
     const signature = await signHmacHex(polarSecret, JSON.stringify(body));
     const { response, events } = await post(route, body, { "x-polar-signature": `sha256=${signature}` });
     expect(response.status).toBe(200);

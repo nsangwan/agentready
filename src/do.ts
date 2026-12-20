@@ -3,7 +3,6 @@ import type {
   AuditReport,
   CompiledBundle,
   DoResult,
-  EntitlementRecord,
   Grade,
   LeaderboardEntry,
   ResourceMap,
@@ -37,23 +36,14 @@ type LedgerRow = {
   updated_at: string;
 };
 
-type EntitlementRow = {
-  domain: string;
-  license_prefix: string;
-  customer_email: string;
-  status: string;
-  product_id: string;
-  updated_at: string;
-};
-
-type LicenseRow = {
+type Grant = {
+  subject: string;
   key_hash: string;
-  key_prefix: string;
-  customer_email: string;
+  customer: string;
   domain: string;
-  status: string;
-  product_id: string;
-  updated_at: string;
+  active: number;
+  expires: number;
+  changed: number;
 };
 
 type LeaderboardRow = {
@@ -104,24 +94,15 @@ export class AgentReadyDO extends DurableObject<Env> {
           updated_at TEXT NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS domain_entitlements (
-          domain TEXT PRIMARY KEY,
-          license_prefix TEXT NOT NULL,
-          customer_email TEXT NOT NULL,
-          status TEXT NOT NULL,
-          product_id TEXT NOT NULL,
-          updated_at TEXT NOT NULL
+        CREATE TABLE IF NOT EXISTS polar_grants (
+          subject TEXT PRIMARY KEY, key_hash TEXT NOT NULL, customer TEXT NOT NULL,
+          domain TEXT NOT NULL, active INTEGER NOT NULL, expires INTEGER NOT NULL,
+          changed INTEGER NOT NULL
         );
-
-        CREATE TABLE IF NOT EXISTS licenses (
-          key_hash TEXT PRIMARY KEY,
-          key_prefix TEXT NOT NULL,
-          customer_email TEXT NOT NULL,
-          domain TEXT NOT NULL,
-          status TEXT NOT NULL,
-          product_id TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        );
+        CREATE INDEX IF NOT EXISTS grant_key ON polar_grants(key_hash);
+        CREATE INDEX IF NOT EXISTS grant_customer ON polar_grants(customer);
+        CREATE TABLE IF NOT EXISTS polar_orders (order_id TEXT PRIMARY KEY, subject TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS validated_keys (key_hash TEXT PRIMARY KEY, customer TEXT NOT NULL);
 
         CREATE TABLE IF NOT EXISTS pro_sessions (
           session_hash TEXT PRIMARY KEY,
@@ -185,16 +166,11 @@ export class AgentReadyDO extends DurableObject<Env> {
 
   async getDomainState(
     domain: string,
-    periodYm: string,
   ): Promise<
     DoResult<{
       report: AuditReport | null;
       resources: ResourceMap | null;
       bundle: CompiledBundle | null;
-      tier: "free" | "pro";
-      monthlyCompiles: number;
-      monthlyTokens: number;
-      compileCap: number;
     }>
   > {
     const auditRows = this.ctx.storage.sql
@@ -203,34 +179,15 @@ export class AgentReadyDO extends DurableObject<Env> {
     const compRows = this.ctx.storage.sql
       .exec<CompilationRow>("SELECT * FROM domain_compilations WHERE domain = ? LIMIT 1", domain)
       .toArray();
-    const ledgerRows = this.ctx.storage.sql
-      .exec<LedgerRow>("SELECT * FROM token_ledger WHERE period_ym = ? LIMIT 1", periodYm)
-      .toArray();
-    const entRows = this.ctx.storage.sql
-      .exec<EntitlementRow>(
-        "SELECT * FROM domain_entitlements WHERE domain = ? AND status = 'active' LIMIT 1",
-        domain,
-      )
-      .toArray();
-
     const report = auditRows[0] ? (JSON.parse(auditRows[0].report_json) as AuditReport) : null;
     const resources = auditRows[0] ? (JSON.parse(auditRows[0].resources_json) as ResourceMap) : null;
     const bundle = compRows[0] ? (JSON.parse(compRows[0].bundle_json) as CompiledBundle) : null;
-    const tier: "free" | "pro" = entRows.length > 0 ? "pro" : "free";
-    const monthlyCompiles = ledgerRows[0]?.compile_count ?? 0;
-    const monthlyTokens = ledgerRows[0]?.tokens_used ?? 0;
-    const compileCap = tier === "pro" ? PRO_MONTHLY_COMPILE_CAP : FREE_MONTHLY_COMPILE_CAP;
-
     return {
       ok: true,
       data: {
         report,
         resources,
         bundle,
-        tier,
-        monthlyCompiles,
-        monthlyTokens,
-        compileCap,
       },
     };
   }
@@ -240,13 +197,7 @@ export class AgentReadyDO extends DurableObject<Env> {
     periodYm: string,
     externalProVerified: boolean,
   ): Promise<DoResult<{ tier: "free" | "pro"; remainingCompiles: number }>> {
-    const entRows = this.ctx.storage.sql
-      .exec<EntitlementRow>(
-        "SELECT * FROM domain_entitlements WHERE domain = ? AND status = 'active' LIMIT 1",
-        domain,
-      )
-      .toArray();
-    const tier: "free" | "pro" = externalProVerified || entRows.length > 0 ? "pro" : "free";
+    const tier = externalProVerified ? "pro" : "free";
 
     const ledgerRows = this.ctx.storage.sql
       .exec<LedgerRow>("SELECT * FROM token_ledger WHERE period_ym = ? LIMIT 1", periodYm)
@@ -317,153 +268,82 @@ export class AgentReadyDO extends DurableObject<Env> {
     };
   }
 
-  async setDomainEntitlement(record: EntitlementRecord): Promise<DoResult<EntitlementRecord>> {
-    this.ctx.storage.sql.exec(
-      `INSERT INTO domain_entitlements (domain, license_prefix, customer_email, status, product_id, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(domain) DO UPDATE SET
-         license_prefix = excluded.license_prefix,
-         customer_email = excluded.customer_email,
-         status = excluded.status,
-         product_id = excluded.product_id,
-         updated_at = excluded.updated_at`,
-      record.domain,
-      record.licenseKeyPrefix,
-      record.customerEmail,
-      record.status,
-      record.productId,
-      record.updatedAt,
-    );
-    return { ok: true, data: record };
+  async recordBillingEntitlement(p: {
+    eventId: string; eventType: string; productId: string; key: string; customer: string;
+    subscription: string; order: string; domain: string; active: boolean; expires: number; changed: number;
+  }): Promise<boolean> {
+    // Polar refund objects omit product_id. Only follow an already scoped order.
+    const scopedRefund = !p.productId && !p.active && p.eventType.startsWith("refund.") && p.order;
+    if (!scopedRefund && (!p.productId || p.productId !== this.env.POLAR_PRODUCT_ID)) return false;
+    const hash = p.key ? await sha256Hex(p.key) : "";
+    const sql = this.ctx.storage.sql;
+    // No awaits between deduplication and the final write, including session invalidation.
+    return this.ctx.storage.transactionSync(() => {
+      const linked = p.order && sql.exec<{subject: string}>(
+        "SELECT subject FROM polar_orders WHERE order_id = ?", p.order).toArray()[0]?.subject;
+      if (scopedRefund && !linked) return false;
+      if (!sql.exec("INSERT OR IGNORE INTO webhook_events VALUES (?, ?, ?)",
+        p.eventId, p.eventType, new Date().toISOString()).rowsWritten) return false;
+      const subject = linked || (p.subscription ? "sub:" + p.subscription : p.order ? "order:" + p.order : hash && "key:" + hash);
+      if (!subject) return true;
+      if (p.order) sql.exec("INSERT OR IGNORE INTO polar_orders VALUES (?, ?)", p.order, subject);
+      const old = sql.exec<Grant>("SELECT * FROM polar_grants WHERE subject = ?", subject).toArray()[0];
+      if (old && (old.changed > p.changed || (!old.active && p.active && old.changed === p.changed))) return false;
+      // An unassigned renewal must never promote a key supplied only on a revocation.
+      const key = hash || (old?.active || !p.active ? old?.key_hash : "") || "";
+      const customer = p.customer || old?.customer || "";
+      const domain = p.domain || old?.domain || "";
+      sql.exec("INSERT OR REPLACE INTO polar_grants VALUES (?, ?, ?, ?, ?, ?, ?)",
+        subject, key, customer, domain, Number(p.active), p.expires || old?.expires || 0, p.changed);
+      if (!p.active) {
+        sql.exec(`DELETE FROM pro_sessions WHERE key_hash = ? OR key_hash IN
+          (SELECT key_hash FROM validated_keys WHERE customer = ? AND customer != '')`, key, customer);
+      }
+      return true;
+    });
   }
 
-  async recordBillingEntitlement(params: {
-    eventId: string;
-    eventType: string;
-    licenseKey?: string;
-    customerEmail: string;
-    domain: string;
-    status: "active" | "revoked";
-    productId: string;
-  }): Promise<DoResult<{ keyPrefix: string; status: "active" | "revoked"; duplicate: boolean }>> {
-    const existing = this.ctx.storage.sql
-      .exec<{ event_id: string }>(
-        "SELECT event_id FROM webhook_events WHERE event_id = ? LIMIT 1",
-        params.eventId,
-      )
-      .toArray();
-    const now = new Date().toISOString();
-
-    if (existing.length > 0) {
-      return {
-        ok: true,
-        data: {
-          keyPrefix: params.licenseKey ? params.licenseKey.slice(0, 9) : "AGRD-PRO",
-          status: params.status,
-          duplicate: true,
-        },
-      };
-    }
-
-    this.ctx.storage.sql.exec(
-      "INSERT INTO webhook_events (event_id, event_type, received_at) VALUES (?, ?, ?)",
-      params.eventId,
-      params.eventType,
-      now,
-    );
-
-    let keyPrefix = "AGRD-PRO";
-    if (params.licenseKey && params.licenseKey.trim()) {
-      const trimmed = params.licenseKey.trim();
-      keyPrefix = trimmed.slice(0, 9);
-      const hash = await sha256Hex(trimmed);
-      if (params.status === "revoked") this.ctx.storage.sql.exec("DELETE FROM pro_sessions WHERE key_hash = ?", hash);
-      this.ctx.storage.sql.exec(
-        `INSERT INTO licenses (key_hash, key_prefix, customer_email, domain, status, product_id, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(key_hash) DO UPDATE SET
-           customer_email = excluded.customer_email,
-           domain = CASE WHEN excluded.domain != '' THEN excluded.domain ELSE licenses.domain END,
-           status = excluded.status,
-           product_id = excluded.product_id,
-           updated_at = excluded.updated_at`,
-        hash,
-        keyPrefix,
-        params.customerEmail,
-        params.domain,
-        params.status,
-        params.productId,
-        now,
-      );
-    }
-
-    return {
-      ok: true,
-      data: {
-        keyPrefix,
-        status: params.status,
-        duplicate: false,
-      },
-    };
+  private grant(hash: string, customer: string, domain?: string) {
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec<Grant>(`SELECT * FROM polar_grants
+      WHERE key_hash = ? OR (customer = ? AND customer != '' AND key_hash = '')
+      ORDER BY (key_hash = ?) DESC, changed DESC, active ASC LIMIT 1`, hash, customer, hash).toArray()[0];
+    if (!row) return undefined;
+    return { valid: !!row.active && (!row.expires || row.expires > Date.now()) &&
+      (!domain || !row.domain || domain === row.domain), domain: row.domain };
   }
 
-  async activateProSession(key: string, session: string, validUntil: number): Promise<void> {
+  async activateProSession(key: string, session: string, validUntil: number, customer = ""): Promise<boolean> {
     const [sessionHash, keyHash] = await Promise.all([sha256Hex(session), sha256Hex(key)]);
-    this.ctx.storage.sql.exec("DELETE FROM pro_sessions WHERE valid_until <= ?", Date.now());
-    this.ctx.storage.sql.exec(
-      "INSERT INTO pro_sessions (session_hash, key_hash, valid_until) VALUES (?, ?, ?)",
-      sessionHash, keyHash, validUntil,
-    );
+    const sql = this.ctx.storage.sql;
+    if (validUntil <= Date.now() || this.grant(keyHash, customer)?.valid === false) return false;
+    sql.exec("DELETE FROM pro_sessions WHERE valid_until <= ?", Date.now());
+    sql.exec("INSERT OR REPLACE INTO validated_keys VALUES (?, ?)", keyHash, customer);
+    sql.exec("INSERT INTO pro_sessions VALUES (?, ?, ?)", sessionHash, keyHash, validUntil);
+    return true;
   }
 
-  async hasProSession(session: string): Promise<boolean> {
-    return this.ctx.storage.sql.exec(
-      "SELECT 1 FROM pro_sessions WHERE session_hash = ? AND valid_until > ?",
-      await sha256Hex(session), Date.now(),
-    ).toArray().length > 0;
+  private validated(hash: string, session: boolean, domain?: string) {
+    const row = this.ctx.storage.sql.exec<{key_hash: string; customer: string}>(`
+      SELECT key_hash, customer FROM pro_sessions JOIN validated_keys USING(key_hash)
+      WHERE ${session ? "session_hash" : "key_hash"} = ? AND valid_until > ? LIMIT 1`,
+      hash, Date.now()).toArray()[0];
+    if (!row) return undefined;
+    return this.grant(row.key_hash, row.customer, domain) ?? { valid: true, domain: "" };
   }
 
-  async verifyLicenseKey(
-    licenseKey: string,
-    targetDomain?: string,
-  ): Promise<DoResult<{ valid: boolean; domain: string; keyPrefix: string }>> {
-    const trimmed = licenseKey.trim();
-    if (!trimmed.toUpperCase().startsWith("AGRD")) {
-      return {
-        ok: true,
-        data: { valid: false, domain: "", keyPrefix: "" },
-      };
-    }
-    const hash = await sha256Hex(trimmed);
-    const activated = this.ctx.storage.sql.exec(
-      "SELECT 1 FROM pro_sessions WHERE key_hash = ? AND valid_until > ? LIMIT 1", hash, Date.now(),
-    ).toArray();
-    if (activated.length) {
-      return { ok: true, data: { valid: true, domain: "", keyPrefix: trimmed.slice(0, 9) } };
-    }
-    const rows = this.ctx.storage.sql
-      .exec<LicenseRow>(
-        "SELECT * FROM licenses WHERE key_hash = ? AND status = 'active' LIMIT 1",
-        hash,
-      )
-      .toArray();
-    if (rows.length === 0) {
-      return {
-        ok: true,
-        data: { valid: false, domain: "", keyPrefix: trimmed.slice(0, 9) },
-      };
-    }
-    const row = rows[0];
-    if (row.domain && targetDomain && row.domain !== targetDomain) {
-      return {
-        ok: true,
-        data: { valid: false, domain: row.domain, keyPrefix: row.key_prefix },
-      };
-    }
-    return {
-      ok: true,
-      data: { valid: true, domain: row.domain, keyPrefix: row.key_prefix },
-    };
+  async hasProSession(session: string, domain?: string): Promise<boolean> {
+    return !!this.validated(await sha256Hex(session), true, domain)?.valid;
+  }
+
+  async verifyLicenseKey(licenseKey: string, domain?: string) {
+    const key = licenseKey.trim();
+    const hash = await sha256Hex(key);
+    // Once validated by Polar, the key is subject to the same expiry as its session.
+    const validated = this.ctx.storage.sql.exec("SELECT 1 FROM validated_keys WHERE key_hash = ?", hash).toArray().length;
+    const grant = !/^AGRD-\S{1,250}$/.test(key) ? undefined
+      : validated ? this.validated(hash, false, domain) : this.grant(hash, "", domain);
+    return { ok: true, data: grant ?? { valid: false, domain: "" } };
   }
 
   async upsertLeaderboardEntry(entry: LeaderboardEntry): Promise<DoResult<LeaderboardEntry>> {

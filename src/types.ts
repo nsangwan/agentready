@@ -152,15 +152,6 @@ export type LeaderboardEntry = {
   auditedAt: string;
 };
 
-export type EntitlementRecord = {
-  licenseKeyPrefix: string;
-  customerEmail: string;
-  domain: string;
-  status: "active" | "revoked";
-  productId: string;
-  updatedAt: string;
-};
-
 export type DoResult<T> =
   | { ok: true; data: T }
   | { ok: false; code: string; status: number; message: string };

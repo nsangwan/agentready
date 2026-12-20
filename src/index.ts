@@ -7,7 +7,7 @@ import {
   handleLeadRequest,
   validatePolarCheckoutUrl,
 } from "./conversion";
-import { AgentReadyDO } from "./do";
+import { AgentReadyDO, FREE_MONTHLY_COMPILE_CAP } from "./do";
 import { captureSentryInBackground } from "./sentry";
 import type {
   AuditReport,
@@ -536,6 +536,7 @@ async function activatePolarLicense(request: Request, env: WorkerEnv, fetcher: t
 
   const denied = () => jsonResponse({ ok: false, error: "This key is invalid, expired, or inactive." }, 403);
   const unavailable = () => jsonResponse({ ok: false, error: "Polar validation is unavailable. Please try again." }, 502);
+  let customer = "";
   let validUntil = Date.now() + 30 * 86_400_000;
   try {
     const response = await fetcher("https://api.polar.sh/v1/customer-portal/license-keys/validate", {
@@ -546,8 +547,9 @@ async function activatePolarLicense(request: Request, env: WorkerEnv, fetcher: t
       signal: AbortSignal.timeout(10000),
     });
     if (!response.ok) return response.status >= 500 || response.status === 429 ? unavailable() : denied();
-    const license = await response.json<{ benefit_id: string; status: string; expires_at?: string | null }>();
+    const license = await response.json<{ customer_id?: string; benefit_id: string; status: string; expires_at?: string | null }>();
     if (license?.benefit_id !== POLAR_BENEFIT_ID || license.status !== "granted") return denied();
+    customer = license.customer_id ?? "";
     if (license.expires_at != null) {
       const expiry = typeof license.expires_at === "string" ? Date.parse(license.expires_at) : NaN;
       if (!Number.isFinite(expiry) || expiry <= Date.now()) return denied();
@@ -558,7 +560,7 @@ async function activatePolarLicense(request: Request, env: WorkerEnv, fetcher: t
   }
 
   const session = crypto.randomUUID();
-  await env.AGENT_DO.getByName("__billing__").activateProSession(key, session, validUntil);
+  if (!await env.AGENT_DO.getByName("__billing__").activateProSession(key, session, validUntil, customer)) return denied();
   return jsonResponse({ ok: true, tier: "pro" }, 200, {
     "Cache-Control": "no-store",
     "Set-Cookie": `__Host-agentready=${session}; Path=/; Secure; HttpOnly; SameSite=Strict; Expires=${new Date(validUntil).toUTCString()}`,
@@ -692,7 +694,7 @@ async function executeAndPersistCompile(params: {
       externalProVerified = true;
     }
   } else if (params.billingSession) {
-    externalProVerified = await params.env.AGENT_DO.getByName("__billing__").hasProSession(params.billingSession);
+    externalProVerified = await params.env.AGENT_DO.getByName("__billing__").hasProSession(params.billingSession, domain);
   }
 
   const domainStub = params.env.AGENT_DO.getByName(domain);
@@ -706,7 +708,7 @@ async function executeAndPersistCompile(params: {
     };
   }
 
-  const stateRes = await domainStub.getDomainState(domain, periodYm);
+  const stateRes = await domainStub.getDomainState(domain);
   let report = stateRes.ok ? stateRes.data.report : null;
   let resources = stateRes.ok ? stateRes.data.resources : null;
 
@@ -818,6 +820,7 @@ async function handleGlobalMcpMessage(
   ctx: ExecutionContext,
   appOrigin: string,
   overrideFetcher?: typeof fetch,
+  bearer?: string,
 ): Promise<Record<string, unknown> | null> {
   const telemetryFetcher = overrideFetcher ?? fetch;
   if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
@@ -876,11 +879,6 @@ async function handleGlobalMcpMessage(
     const toolName = typeof msg.params?.name === "string" ? msg.params.name : "";
     const knownTool = toolName === "audit_domain_agent_readiness" || toolName === "compile_verified_llms_txt";
 
-    emitTelemetry(ctx, {
-      kind: "funnel", stage: "mcp_call", route: "/mcp",
-      context: { scope: "global", tool: knownTool ? toolName : "unknown" },
-    }, telemetryFetcher);
-
     if (!knownTool) {
       return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool "${toolName}".` } };
     }
@@ -888,6 +886,9 @@ async function handleGlobalMcpMessage(
     const domainArg = extractDomainInput(args) || extractDomainInput(msg.params);
     const livePolarCheckoutUrl = validatePolarCheckoutUrl(env.POLAR_CHECKOUT_URL);
 
+    if (toolName === "compile_verified_llms_txt" && args.licenseKey !== undefined && typeof args.licenseKey !== "string") {
+      return { jsonrpc: "2.0", id, error: { code: -32602, message: "licenseKey must be a string." } };
+    }
     if (isEmptyDomainToken(domainArg)) {
       const message = "A public domain is required.";
       return {
@@ -908,18 +909,6 @@ async function handleGlobalMcpMessage(
         resolveProbeFetcher(domainArg, appOrigin, env, ctx, overrideFetcher),
       );
       if (!res.ok) {
-        const reason = res.error.includes('"') ? "Invalid or reserved hostname." : res.error;
-        emitTelemetry(ctx, {
-          kind: "friction", route: "/mcp", category: "verifier_fail", rule: "audit_blocked",
-          message: reason, context: { status: res.status, tool: toolName },
-        }, telemetryFetcher);
-        captureSentryInBackground(ctx, {
-          dsn: env.SENTRY_DSN,
-          level: "warning",
-          route: "POST /mcp#audit_domain_agent_readiness",
-          message: `MCP audit failed: ${reason}`,
-          fetcher: telemetryFetcher,
-        });
         const errorDetails = buildMcpErrorDetails(
           "audit_domain_agent_readiness",
           res.error,
@@ -975,13 +964,13 @@ async function handleGlobalMcpMessage(
           : undefined;
       const res = await executeAndPersistCompile({
         rawDomain: domainArg,
-        licenseKey: licenseArg,
+        licenseKey: bearer || licenseArg,
         env,
         appOrigin,
         fetcher: resolveProbeFetcher(domainArg, appOrigin, env, ctx, overrideFetcher),
       });
       if (!res.ok) {
-        captureSentryInBackground(ctx, {
+        if (res.status >= 500) captureSentryInBackground(ctx, {
           dsn: env.SENTRY_DSN,
           level: "warning",
           route: "POST /mcp#compile_verified_llms_txt",
@@ -1019,6 +1008,7 @@ async function handleGlobalMcpMessage(
       }
       const payload = {
         domain: res.bundle.domain,
+        tier: res.bundle.tier,
         proUpgrade: proUpgrade(res.bundle.domain, appOrigin, livePolarCheckoutUrl),
         beforeScore: res.bundle.beforeScore,
         afterScore: res.bundle.afterScore,
@@ -1050,8 +1040,6 @@ async function handleDomainMcpMessage(
   msg: JsonRpcRequest,
   report: AuditReport,
   bundle: CompiledBundle,
-  ctx: ExecutionContext,
-  fetcher: typeof fetch,
 ): Promise<Record<string, unknown> | null> {
   if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
     return {
@@ -1110,10 +1098,14 @@ async function handleDomainMcpMessage(
         ? (msg.params.arguments as Record<string, unknown>)
         : {};
 
-    emitTelemetry(ctx, {
-      kind: "funnel", stage: "mcp_call", route: "/mcp/:domain",
-      context: { scope: "domain_bridge", tool: safeText(toolName, 80) },
-    }, fetcher);
+    const raw = msg.params?.arguments;
+    if ((raw !== undefined && (!raw || typeof raw !== "object" || Array.isArray(raw))) ||
+        (toolName === "search_domain_knowledge" && (typeof args.query !== "string" || !args.query.trim() ||
+          (args.limit !== undefined && (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 10)))) ||
+        (toolName === "get_domain_overview" && args.includeRules !== undefined && typeof args.includeRules !== "boolean") ||
+        (toolName === "list_openapi_operations" && args.method !== undefined && typeof args.method !== "string")) {
+      return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid bridge tool arguments." } };
+    }
 
     if (toolName === "get_domain_overview") {
       const includeRules = Boolean(args.includeRules);
@@ -1220,6 +1212,14 @@ async function routeRequest(
   const fetcher = overrides?.externalFetcher ?? fetch;
   const url = new URL(request.url);
   const path = url.pathname;
+  const bearer = request.headers.get("authorization")?.match(/^Bearer\s+(AGRD-\S{1,250})$/i)?.[1];
+  const telemetryAllowed = url.origin === "https://agentready.pistacks.com" &&
+    !request.headers.has("x-pistack-internal") && url.searchParams.get("internal") !== "1" &&
+    !request.headers.has("x-synthetic") && !request.headers.has("x-pistack-synthetic") &&
+    !/synthetic|smoke|healthcheck|uptimerobot|probe|curl\//i.test(request.headers.get("user-agent") ?? "");
+  const track = (event: TelemetryEvent) => {
+    if (telemetryAllowed) emitTelemetry(ctx, event, fetcher);
+  };
   const method = request.method.toUpperCase();
   const appOrigin = (env.APP_ORIGIN || `${url.protocol}//${url.host}`).replace(/\/$/, "");
   const livePolarCheckoutUrl = validatePolarCheckoutUrl(env.POLAR_CHECKOUT_URL);
@@ -1227,8 +1227,25 @@ async function routeRequest(
   const probeFetcherFor = (rawDom: string) =>
     resolveProbeFetcher(rawDom, appOrigin, env, ctx, overrides?.externalFetcher);
 
+  function finishMcp(msg: JsonRpcRequest, response: Record<string, unknown>, bridge?: string) {
+    const result = response.result as Record<string, unknown> | undefined;
+    if (!result || result.isError || msg.method === "ping") return response;
+    result._meta = { upgrade: {
+      plan: "AgentReady Pro ($99/mo)", monthlyUsd: 99, freeMonthlyCompiles: FREE_MONTHLY_COMPILE_CAP,
+      pricingUrl: appOrigin + "/pricing#upgrade-pro",
+      ...(livePolarCheckoutUrl ? { polarCheckoutUrl: livePolarCheckoutUrl, checkoutUrl: appOrigin + "/checkout/pro" } : {}),
+      wiseB2bUrl: appOrigin + "/b2b-agency-api", wiseB2bInvoiceUrl: appOrigin + "/api/v1/lead",
+    } };
+    const domain = bridge || (result.structuredContent as { domain?: string })?.domain;
+    if (msg.method === "tools/call" && domain && !/(^|\.)(example\.(com|org|net)|pistacks\.com|preps\.in)$/.test(domain)) {
+      track({ kind: "funnel", stage: "mcp_call", route: bridge ? "/mcp/:domain" : "/mcp",
+        context: { scope: bridge ? "domain_bridge" : "global", tool: String(msg.params?.name) } });
+    }
+    return response;
+  }
+
   async function loadReport(domain: string) {
-    const state = await env.AGENT_DO.getByName(domain).getDomainState(domain, currentPeriodYm());
+    const state = await env.AGENT_DO.getByName(domain).getDomainState(domain);
     if (state.ok && state.data.report) return { ok: true as const, report: state.data.report };
     return executeAndPersistAudit(domain, env, probeFetcherFor(domain));
   }
@@ -1238,6 +1255,12 @@ async function routeRequest(
   }
 
   try {
+    if (method === "GET" && /^\/(?:api\/)?checkout(?:\/(?:pro|monthly|pro-monthly|agentready-pro))?\/?$/.test(path)) {
+      return livePolarCheckoutUrl?.startsWith("https://buy.polar.sh/")
+        ? Response.redirect(livePolarCheckoutUrl, 307)
+        : jsonResponse({ ok: false, error: "Checkout unavailable." }, 503);
+    }
+
     // 1. Static / Self-Agent-Readiness Discovery Endpoints
     if (method === "GET" && (path === "/health" || path === "/healthz")) {
       return jsonResponse({ ok: true, service: "agentready", status: "healthy" });
@@ -1336,14 +1359,8 @@ async function routeRequest(
       if (Array.isArray(payload)) {
         const responses: Record<string, unknown>[] = [];
         for (const item of payload) {
-        const r = await handleGlobalMcpMessage(
-          item as JsonRpcRequest,
-          env,
-          ctx,
-          appOrigin,
-          overrides?.externalFetcher,
-        );
-          if (r) responses.push(r);
+          const r = await handleGlobalMcpMessage(item, env, ctx, appOrigin, overrides?.externalFetcher, bearer);
+          if (r) responses.push(finishMcp(item, r));
         }
         if (responses.length === 0) {
           return new Response(null, { status: 202, headers: CORS_HEADERS });
@@ -1357,11 +1374,12 @@ async function routeRequest(
         ctx,
         appOrigin,
         overrides?.externalFetcher,
+        bearer,
       );
       if (!rpcResp) {
         return new Response(null, { status: 202, headers: CORS_HEADERS });
       }
-      return jsonResponse(rpcResp, 200);
+      return jsonResponse(finishMcp(payload as JsonRpcRequest, rpcResp), 200);
     }
 
     // 3. Per-Domain Hosted Streamable HTTP MCP Bridge (/mcp/:domain)
@@ -1421,7 +1439,7 @@ async function routeRequest(
       }
 
       const domainStub = env.AGENT_DO.getByName(validated.domain);
-      const stateRes = await domainStub.getDomainState(validated.domain, currentPeriodYm());
+      const stateRes = await domainStub.getDomainState(validated.domain);
       let report = stateRes.ok ? stateRes.data.report : null;
       let resources = stateRes.ok ? stateRes.data.resources : null;
       let bundle = stateRes.ok ? stateRes.data.bundle : null;
@@ -1456,10 +1474,8 @@ async function routeRequest(
             item as JsonRpcRequest,
             report,
             bundle,
-            ctx,
-            fetcher,
           );
-          if (r) responses.push(r);
+          if (r) responses.push(finishMcp(item, r, validated.domain));
         }
         if (responses.length === 0) {
           return new Response(null, { status: 202, headers: CORS_HEADERS });
@@ -1472,13 +1488,11 @@ async function routeRequest(
         payload as JsonRpcRequest,
         report,
         bundle,
-        ctx,
-        fetcher,
       );
       if (!rpcResp) {
         return new Response(null, { status: 202, headers: CORS_HEADERS });
       }
-      return jsonResponse(rpcResp, 200);
+      return jsonResponse(finishMcp(payload as JsonRpcRequest, rpcResp, validated.domain), 200);
     }
 
     // 4. REST API Routes
@@ -1490,7 +1504,7 @@ async function routeRequest(
       return await handleIntentRequest(
         request,
         env,
-        (event) => emitTelemetry(ctx, event, fetcher),
+        track,
         CORS_HEADERS,
       );
     }
@@ -1499,7 +1513,7 @@ async function routeRequest(
       return await handleLeadRequest(
         request,
         env,
-        (event) => emitTelemetry(ctx, event, fetcher),
+        track,
         CORS_HEADERS,
       );
     }
@@ -1513,7 +1527,7 @@ async function routeRequest(
       }
       if (bodyObj?.event === "upgrade_click") {
         const source = typeof bodyObj.source === "string" ? safeText(bodyObj.source, 80) : "web";
-        emitTelemetry(ctx, { kind: "funnel", stage: "upgrade_click", route: "/", context: { source } }, fetcher);
+        track({ kind: "funnel", stage: "upgrade_click", route: "/", context: { source } });
       }
       return jsonResponse({ ok: true }, 202);
     }
@@ -1544,18 +1558,6 @@ async function routeRequest(
 
       const result = await executeAndPersistAudit(rawDomain, env, probeFetcherFor(rawDomain));
       if (!result.ok) {
-        emitTelemetry(ctx, {
-          kind: "friction", route: path, category: "verifier_fail", rule: "audit_blocked",
-          message: result.error, context: { status: result.status },
-        }, fetcher);
-        captureSentryInBackground(ctx, {
-          dsn: env.SENTRY_DSN,
-          level: "warning",
-          route: "POST /api/v1/audit",
-          domain: rawDomain,
-          message: `Audit validation or probe failed: ${result.error}`,
-          fetcher,
-        });
         return jsonResponse({ ok: false, error: result.error }, result.status);
       }
 
@@ -1571,16 +1573,24 @@ async function routeRequest(
         });
       }
 
-      emitTelemetry(ctx, {
+      track({
         kind: "funnel", stage: sample ? "sample_run" : "real_run", route: path,
         context: { score: result.report.totalScore, grade: result.report.grade },
-      }, fetcher);
+      });
 
       if (isBrowserForm) {
         return Response.redirect(`${appOrigin}/audit/${encodeURIComponent(result.report.domain)}`, 303);
       }
 
       return jsonResponse({ ok: true, report: result.report }, 200);
+    }
+
+    if (method === "GET" && ["/api/v1/billing/entitlement", "/api/v1/entitlement", "/api/entitlement"].includes(path)) {
+      const headers = { "Cache-Control": "private, no-store" };
+      if (!bearer) return jsonResponse({ ok: false, error: "Bearer license required." }, 401, headers);
+      const { data } = await env.AGENT_DO.getByName("__billing__").verifyLicenseKey(bearer);
+      return jsonResponse({ ok: true, active: data.valid, tier: data.valid ? "pro" : "free",
+        ...(data.valid && data.domain ? { domain: data.domain } : {}) }, 200, headers);
     }
 
     if (method === "POST" && path === "/api/v1/billing/activate-license") {
@@ -1600,7 +1610,7 @@ async function routeRequest(
         body && typeof body === "object" && !Array.isArray(body) && typeof body.licenseKey === "string"
           ? body.licenseKey
           : undefined;
-      const licenseKey = bodyKey || headerKey;
+      const licenseKey = bearer || bodyKey || headerKey;
       const rawDomain = extractDomainInput(body);
 
       const compiled = await executeAndPersistCompile({
@@ -1613,10 +1623,11 @@ async function routeRequest(
       });
 
       if (!compiled.ok) {
-        emitTelemetry(ctx, {
+        if (compiled.status === 400) return jsonResponse({ ok: false, code: compiled.code, error: compiled.error }, 400);
+        track({
           kind: "friction", route: path, category: "verifier_fail", rule: compiled.code,
           message: compiled.error, context: { status: compiled.status },
-        }, fetcher);
+        });
         captureSentryInBackground(ctx, {
           dsn: env.SENTRY_DSN,
           level: "warning",
@@ -1637,7 +1648,7 @@ async function routeRequest(
         );
       }
 
-      emitTelemetry(ctx, {
+      track({
         kind: "funnel", stage: "real_run", route: path,
         context: {
           beforeScore: compiled.bundle.beforeScore,
@@ -1645,7 +1656,7 @@ async function routeRequest(
           generator: compiled.bundle.generator,
           tier: compiled.bundle.tier,
         },
-      }, fetcher);
+      });
 
       return jsonResponse(
         {
@@ -1676,10 +1687,10 @@ async function routeRequest(
       if (reason) {
         const denied = jsonResponse({ ok: false, error: "Invalid Polar webhook HMAC signature." }, 401);
         if (reason === "unsigned") return denied;
-        emitTelemetry(ctx, {
+        track({
           kind: "friction", route: path, category: "billing", rule: "polar_webhook_invalid_signature",
           message: "Invalid Polar webhook HMAC signature.", context: { status: 401 },
-        }, fetcher);
+        });
         captureSentryInBackground(ctx, {
           dsn: env.SENTRY_DSN,
           level: "warning",
@@ -1706,101 +1717,63 @@ async function routeRequest(
         return jsonResponse({ ok: false, error: "Malformed webhook JSON body." }, 400);
       }
 
-      const eventType = typeof eventPayload.type === "string" ? eventPayload.type : "unknown";
-      const dataObj =
-        eventPayload.data && typeof eventPayload.data === "object"
-          ? (eventPayload.data as Record<string, unknown>)
-          : {};
-      const productId = dataObj.product_id ?? eventPayload.product_id;
-      if (productId != null && productId !== env.POLAR_PRODUCT_ID) {
+      const eventType = eventPayload?.type;
+      const data = eventPayload?.data;
+      if (typeof eventType !== "string" || !data || typeof data !== "object") {
+        return jsonResponse({ ok: true, ignored: "unsupported" });
+      }
+      const d = data as Record<string, unknown>;
+      const str = (value: unknown) => typeof value === "string" ? value.trim() : "";
+      const field = (obj: unknown, name: string) =>
+        obj && typeof obj === "object" ? str((obj as Record<string, unknown>)[name]) : "";
+      const productId = str(d.product_id ?? eventPayload.product_id);
+      const refund = ["refund.created", "refund.updated"].includes(eventType) && d.status === "succeeded";
+      if ((!productId && !refund) || (productId && productId !== env.POLAR_PRODUCT_ID)) {
         return jsonResponse({ ok: true, ignored: "other_product" });
       }
-      const eventId =
-        request.headers.get("webhook-id") ||
-        (typeof dataObj.id === "string" ? `${eventType}:${dataObj.id}` : crypto.randomUUID());
-
-      const isRevoke = /revoked|canceled|cancelled|refunded|expired/i.test(eventType);
-      const status: "active" | "revoked" = isRevoke ? "revoked" : "active";
-
-      const propsObj =
-        dataObj.properties && typeof dataObj.properties === "object"
-          ? (dataObj.properties as Record<string, unknown>)
-          : {};
-      const metaObj =
-        dataObj.metadata && typeof dataObj.metadata === "object"
-          ? (dataObj.metadata as Record<string, unknown>)
-          : {};
-      const customObj =
-        dataObj.custom_field_data && typeof dataObj.custom_field_data === "object"
-          ? (dataObj.custom_field_data as Record<string, unknown>)
-          : {};
-      const customerObj =
-        dataObj.customer && typeof dataObj.customer === "object"
-          ? (dataObj.customer as Record<string, unknown>)
-          : {};
-
-      const licenseKey =
-        (typeof dataObj.license_key === "string" && dataObj.license_key) ||
-        (typeof dataObj.key === "string" && dataObj.key) ||
-        (typeof propsObj.license_key === "string" && propsObj.license_key) ||
-        (typeof metaObj.license_key === "string" && metaObj.license_key) ||
-        undefined;
-
-      const customerEmail =
-        (typeof customerObj.email === "string" && customerObj.email) ||
-        (typeof dataObj.customer_email === "string" && dataObj.customer_email) ||
-        "";
-
-      const rawDomain =
-        (typeof metaObj.domain === "string" && metaObj.domain) ||
-        (typeof customObj.domain === "string" && customObj.domain) ||
-        "";
-
-      const normDom = rawDomain ? normalizeAndValidateDomain(rawDomain) : null;
-      const licenseOnly = productId === env.POLAR_PRODUCT_ID &&
-        (typeof metaObj.workspace_id !== "string" || !metaObj.workspace_id.trim());
-      const cleanDomain = !licenseOnly && normDom?.ok ? normDom.domain : "";
-
-      // Keep payment deduplication and key revocations, but never grant an unassigned order.
-      const billingStub = env.AGENT_DO.getByName("__billing__");
-      const recorded = await billingStub.recordBillingEntitlement({
-        eventId,
-        eventType,
-        licenseKey: licenseOnly && !isRevoke ? undefined : licenseKey,
-        customerEmail,
-        domain: cleanDomain,
-        status,
-        productId: env.POLAR_PRODUCT_ID,
-      });
-
-      if (cleanDomain) {
-        const domainStub = env.AGENT_DO.getByName(cleanDomain);
-        await domainStub.setDomainEntitlement({
-          domain: cleanDomain,
-          licenseKeyPrefix: recorded.ok ? recorded.data.keyPrefix : "AGRD-PRO",
-          customerEmail,
-          status,
-          productId: env.POLAR_PRODUCT_ID,
-          updatedAt: new Date().toISOString(),
-        });
-      }
-
-      // Entitlements default to active even for unrelated webhook types.
       const isPayment = eventType === "subscription.active" || eventType === "order.paid";
-      if (isPayment && recorded.ok && !recorded.data.duplicate) {
-        emitTelemetry(ctx, {
+      const renewal = ["subscription.cycled", "subscription.resumed", "subscription.uncanceled"].includes(eventType);
+      const revoke = refund || ["order.refunded", "subscription.revoked", "subscription.canceled",
+        "subscription.cancelled", "subscription.expired", "subscription.paused"].includes(eventType);
+      if (!isPayment && !renewal && !revoke) return jsonResponse({ ok: true, ignored: "unsupported" });
+
+      const rawDomain = field(d.metadata, "domain") || field(d.custom_field_data, "domain");
+      const norm = rawDomain && normalizeAndValidateDomain(rawDomain);
+      const licenseOnly = !field(d.metadata, "workspace_id");
+      const cleanDomain = !licenseOnly && norm && norm.ok ? norm.domain : "";
+      const key = str(d.license_key) || str(d.key) || field(d.properties, "license_key");
+      const deadlines = [d.expires_at, d.ends_at, d.current_period_end, field(d.subscription, "current_period_end") || null]
+        .filter(value => value != null).map(value => Date.parse(str(value)));
+      const expires = deadlines.length ? Math.min(...deadlines) : 0;
+      const changed = Date.parse(str(eventPayload.timestamp ?? d.modified_at));
+      const active = !revoke && (!deadlines.length || expires > Date.now()) && (!rawDomain || !!cleanDomain || licenseOnly);
+      const status = active ? "active" : "revoked";
+      // Only Standard Webhooks signs the ID. Legacy delivery identity must come from the signed bytes.
+      const eventId = request.headers.get("webhook-signature")?.trim()
+        ? request.headers.get("webhook-id")!
+        : "body:" + btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", rawBody))));
+      const recorded = await env.AGENT_DO.getByName("__billing__").recordBillingEntitlement({
+        eventId, eventType, productId, active, domain: cleanDomain,
+        key: refund || (licenseOnly && active) ? "" : key,
+        customer: refund ? "" : str(d.customer_id) || field(d.customer, "id"),
+        subscription: eventType.startsWith("subscription.") ? str(d.id) : str(d.subscription_id),
+        order: eventType.startsWith("order.") ? str(d.id) : str(d.order_id),
+        expires: Number.isFinite(expires) ? expires : 0,
+        changed: Number.isFinite(changed) ? changed : Date.now(),
+      });
+      if (isPayment && active && recorded) {
+        track({
           kind: "funnel", stage: "checkout_paid", route: path,
           context: { eventType, status },
-        }, fetcher);
+        });
       }
-
       if (licenseOnly) return jsonResponse({ ok: true, mode: "license_key_activation" });
       return jsonResponse({
         ok: true,
         eventType,
         status,
         domain: cleanDomain || null,
-        duplicate: recorded.ok ? recorded.data.duplicate : false,
+        duplicate: !recorded,
       });
     }
 
@@ -1911,7 +1884,7 @@ async function routeRequest(
       }
 
       const domainStub = env.AGENT_DO.getByName(validated.domain);
-      const state = await domainStub.getDomainState(validated.domain, currentPeriodYm());
+      const state = await domainStub.getDomainState(validated.domain);
       let report = state.ok ? state.data.report : null;
       const bundle = state.ok ? state.data.bundle : null;
 
@@ -1972,10 +1945,10 @@ async function routeRequest(
       : path.startsWith("/mcp/")
         ? decodeURIComponent(path.slice("/mcp/".length)).split("/")[0]
         : undefined;
-    emitTelemetry(ctx, {
+    track({
       kind: "error", route: path, errorName: err instanceof Error ? err.name : "Error",
       message, stack: err instanceof Error ? err.stack ?? "" : "", context: { method },
-    }, fetcher);
+    });
     captureSentryInBackground(ctx, {
       dsn: env.SENTRY_DSN,
       level: "error",
