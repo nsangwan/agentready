@@ -1293,6 +1293,81 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
   const benefit = "9b4ac3fb-17d7-4350-8de1-28c8ad177d07";
   const origin = "https://agentready.pistacks.com";
 
+  const webhookUrl = origin + "/api/webhooks/polar";
+
+  async function checkDelivery(headers: Record<string, string>, body = '{"private":"customer@example.org"}') {
+    const warnings: string[] = [];
+    const ctx = createExecutionContext();
+    const response = await handleWorkerRequest(
+      new Request(webhookUrl, { method: "POST", headers, body }),
+      { ...env, POLAR_WEBHOOK_SECRET: secret },
+      ctx,
+      { externalFetcher: async (_input, init) => {
+        if (new Headers(init?.headers).get("Content-Type") === "application/x-sentry-envelope") {
+          warnings.push(String(init?.body).split("\n")[2]);
+        }
+        return new Response(null, { status: 202 });
+      } },
+    );
+    await waitOnExecutionContext(ctx);
+    return { status: response.status, warnings };
+  }
+
+  it.each([undefined, "", "   "])("quietly denies unsigned probes %#", async signature => {
+    const headers: Record<string, string> = {};
+    if (signature !== undefined) headers["webhook-signature"] = signature;
+    expect(await checkDelivery(headers)).toEqual({ status: 401, warnings: [] });
+  });
+
+  it.each(["missing_headers", "invalid_timestamp", "timestamp_out_of_range", "malformed_signature", "signature_mismatch"])(
+    "reports only safe Polar diagnostics for %s", async reason => {
+      const ts = Math.floor(Date.now() / 1000) - (reason === "timestamp_out_of_range" ? 301 : 0);
+      const signature = reason === "malformed_signature" ? "v1,private" : "v1," + btoa("x".repeat(32));
+      const { status, warnings } = await checkDelivery({
+        "webhook-id": "private-message-id",
+        ...(reason === "missing_headers" ? {} : { "webhook-timestamp": reason === "invalid_timestamp" ? "bad" : String(ts) }),
+        "webhook-signature": signature,
+      });
+      expect(status).toBe(401);
+      expect(warnings).toHaveLength(1);
+      expect(JSON.parse(warnings[0])).toMatchObject({
+        level: "warning",
+        extra: { reason, headers: { "webhook-signature": { present: true, length: signature.length } } },
+      });
+      for (const value of [secret, signature, "private-message-id", "customer@example.org"]) {
+        expect(warnings[0]).not.toContain(value);
+      }
+    },
+  );
+
+  it("signs the exact bytes including a UTF-8 BOM before parsing JSON", async () => {
+    const ts = String(Math.floor(Date.now() / 1000));
+    const body = '\uFEFF{ "product_id": "other", "note": "₹" }';
+    const sig = await signHmacBase64(secret, `msg.${ts}.${body}`);
+    const headers = { "webhook-id": "msg", "webhook-timestamp": ts, "webhook-signature": `v1,${sig}` };
+    expect((await checkDelivery(headers, body)).status).toBe(200);
+    expect((await checkDelivery(headers, body.slice(1))).status).toBe(401);
+  });
+
+  it.each(["GET", "HEAD"])("rejects %s on the Polar endpoint", async method => {
+    expect((await invokeWorker(new Request(webhookUrl, { method }))).status).toBe(405);
+  });
+
+  it("enforces the inclusive 256 KiB cap on streamed bytes without Content-Length", async () => {
+    const body = "é".repeat(128 * 1024);
+    expect((await checkDelivery({}, body)).status).toBe(401);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(body));
+        controller.enqueue(new Uint8Array(1));
+        controller.close();
+      },
+    });
+    const request = new Request(webhookUrl, { method: "POST", body: stream });
+    expect(request.headers.has("Content-Length")).toBe(false);
+    expect((await invokeWorker(request, { polarSecret: secret })).status).toBe(413);
+  });
+
   async function sendStandard(configured: string, signingKey: string, productId = product, age = 0) {
     const body = JSON.stringify({
       type: "order.paid",

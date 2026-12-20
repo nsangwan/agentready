@@ -1,3 +1,4 @@
+import { readBoundedBody } from "./body";
 import registry from "../server.json";
 import { buildHostedMcpTools, compileAndVerifyBundle, searchBundleKnowledge } from "./compiler";
 import {
@@ -511,7 +512,7 @@ function base64ToBytes(b64: string): Uint8Array | null {
   }
 }
 
-async function verifyHmacSha256(keyBytes: Uint8Array, signatureBytes: Uint8Array, message: string): Promise<boolean> {
+async function verifyHmacSha256(keyBytes: Uint8Array, signatureBytes: Uint8Array, message: Uint8Array): Promise<boolean> {
   if (keyBytes.byteLength === 0 || signatureBytes.byteLength === 0) return false;
   const cryptoKey = await crypto.subtle.importKey(
     "raw",
@@ -520,7 +521,7 @@ async function verifyHmacSha256(keyBytes: Uint8Array, signatureBytes: Uint8Array
     false,
     ["verify"],
   );
-  return crypto.subtle.verify("HMAC", cryptoKey, signatureBytes, new TextEncoder().encode(message));
+  return crypto.subtle.verify("HMAC", cryptoKey, signatureBytes, message);
 }
 
 const POLAR_BENEFIT_ID = "9b4ac3fb-17d7-4350-8de1-28c8ad177d07";
@@ -564,14 +565,20 @@ async function activatePolarLicense(request: Request, env: WorkerEnv, fetcher: t
   });
 }
 
-async function verifyPolarWebhookSignature(
-  request: Request,
-  rawBody: string,
-  secret: string,
-): Promise<boolean> {
-  const trimmedSecret = secret.trim();
-  if (!trimmedSecret) return false;
+const POLAR_MAX_BYTES = 256 * 1024;
 
+async function polarSignatureFailure(
+  headers: Headers,
+  rawBody: Uint8Array,
+  secret: string,
+): Promise<string | null> {
+  const whId = headers.get("webhook-id")?.trim();
+  const whTs = headers.get("webhook-timestamp")?.trim();
+  const whSig = headers.get("webhook-signature")?.trim();
+  const directSig = headers.get("x-polar-signature")?.trim();
+  if (!whSig && !directSig) return "unsigned";
+
+  const trimmedSecret = secret.trim();
   const candidateKeyBytes: Uint8Array[] = [new TextEncoder().encode(trimmedSecret)];
   if (trimmedSecret.startsWith("whsec_")) {
     const suffix = trimmedSecret.slice("whsec_".length);
@@ -586,45 +593,35 @@ async function verifyPolarWebhookSignature(
     if (decoded && decoded.byteLength >= 16) candidateKeyBytes.push(decoded);
   }
 
-  // 1. Standard Webhooks (webhook-id + webhook-timestamp + webhook-signature: v1,<base64>)
-  const whId = request.headers.get("webhook-id")?.trim();
-  const whTs = request.headers.get("webhook-timestamp")?.trim();
-  const whSig = request.headers.get("webhook-signature")?.trim();
-  if (whId && whTs && whSig) {
-    const tsNum = Number(whTs);
-    if (!/^\d+$/.test(whTs) || Math.abs(Math.floor(Date.now() / 1000) - tsNum) > 300) {
-      return false;
+  let message = rawBody;
+  const signatures: Uint8Array[] = [];
+  if (whSig) {
+    if (!whId || !whTs) return "missing_headers";
+    if (!/^\d+$/.test(whTs)) return "invalid_timestamp";
+    if (Math.abs(Math.floor(Date.now() / 1000) - Number(whTs)) > 300) return "timestamp_out_of_range";
+
+    const prefix = new TextEncoder().encode(`${whId}.${whTs}.`);
+    message = new Uint8Array(prefix.length + rawBody.length);
+    message.set(prefix);
+    message.set(rawBody, prefix.length);
+    for (const part of whSig.split(/,?\s+/)) {
+      if (!part.startsWith("v1,")) continue;
+      const bytes = base64ToBytes(part.slice(3));
+      if (bytes?.length === 32) signatures.push(bytes);
     }
-    const signedPayload = `${whId}.${whTs}.${rawBody}`;
-    const parts = whSig.split(/,?\s+/);
-    for (const part of parts) {
-      const [ver, b64] = part.split(",");
-      if (ver === "v1" && b64) {
-        const sigBytes = base64ToBytes(b64);
-        if (!sigBytes) continue;
-        for (const keyBytes of candidateKeyBytes) {
-          if (await verifyHmacSha256(keyBytes, sigBytes, signedPayload)) {
-            return true;
-          }
-        }
-      }
-    }
+  } else if (directSig) {
+    // Preserve legacy direct HMAC only when no Standard Webhooks signature is supplied.
+    const bytes = hexToBytes(directSig);
+    if (bytes?.length === 32) signatures.push(bytes);
   }
 
-  // 2. Direct HMAC-SHA256 header (x-polar-signature: sha256=<hex> or <hex>)
-  const directSig = request.headers.get("x-polar-signature");
-  if (directSig) {
-    const sigBytes = hexToBytes(directSig);
-    if (sigBytes) {
-      for (const keyBytes of candidateKeyBytes) {
-        if (await verifyHmacSha256(keyBytes, sigBytes, rawBody)) {
-          return true;
-        }
-      }
+  if (!signatures.length) return "malformed_signature";
+  for (const signature of signatures) {
+    for (const key of candidateKeyBytes) {
+      if (await verifyHmacSha256(key, signature, message)) return null;
     }
   }
-
-  return false;
+  return "signature_mismatch";
 }
 
 function resolveProbeFetcher(
@@ -1666,13 +1663,19 @@ async function routeRequest(
       return jsonResponse({ ok: true, entries }, 200);
     }
 
-    if (method === "POST" && path === "/api/webhooks/polar") {
-      if (!env.POLAR_WEBHOOK_SECRET) {
+    if (path === "/api/webhooks/polar") {
+      if (method !== "POST") {
+        return new Response(null, { status: 405, headers: { Allow: "POST, OPTIONS" } });
+      }
+      if (!env.POLAR_WEBHOOK_SECRET?.trim()) {
         return jsonResponse({ ok: false, error: "Webhook signing secret is not configured." }, 503);
       }
-      const rawBody = await request.text();
-      const verified = await verifyPolarWebhookSignature(request, rawBody, env.POLAR_WEBHOOK_SECRET);
-      if (!verified) {
+      const rawBody = await readBoundedBody(request, POLAR_MAX_BYTES);
+      if (!rawBody) return jsonResponse({ ok: false, error: "Webhook body too large." }, 413);
+      const reason = await polarSignatureFailure(request.headers, rawBody, env.POLAR_WEBHOOK_SECRET);
+      if (reason) {
+        const denied = jsonResponse({ ok: false, error: "Invalid Polar webhook HMAC signature." }, 401);
+        if (reason === "unsigned") return denied;
         emitTelemetry(ctx, {
           kind: "friction", route: path, category: "billing", rule: "polar_webhook_invalid_signature",
           message: "Invalid Polar webhook HMAC signature.", context: { status: 401 },
@@ -1682,14 +1685,23 @@ async function routeRequest(
           level: "warning",
           route: "POST /api/webhooks/polar",
           message: "Rejected invalid Polar webhook HMAC signature",
+          extra: {
+            reason,
+            bodyBytes: rawBody.byteLength,
+            headers: Object.fromEntries(
+              ["webhook-id", "webhook-timestamp", "webhook-signature", "x-polar-signature"].map(name => [
+                name, { present: request.headers.has(name), length: request.headers.get(name)?.length ?? 0 },
+              ]),
+            ),
+          },
           fetcher,
         });
-        return jsonResponse({ ok: false, error: "Invalid Polar webhook HMAC signature." }, 401);
+        return denied;
       }
 
       let eventPayload: Record<string, unknown>;
       try {
-        eventPayload = JSON.parse(rawBody) as Record<string, unknown>;
+        eventPayload = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(rawBody)) as Record<string, unknown>;
       } catch {
         return jsonResponse({ ok: false, error: "Malformed webhook JSON body." }, 400);
       }

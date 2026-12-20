@@ -1,3 +1,5 @@
+import { readBoundedBody } from "./body";
+
 export const BILLING_CURRENCIES = ["USD", "EUR", "GBP", "CAD"] as const;
 export type BillingCurrency = (typeof BILLING_CURRENCIES)[number];
 
@@ -127,38 +129,9 @@ async function enforcePerIpRateLimit(
   return true;
 }
 
-async function readBoundedUtf8Body(
-  request: Request,
-  maxBytes: number,
-): Promise<string | null> {
-  const contentLengthHeader = request.headers.get("Content-Length");
-  if (contentLengthHeader !== null) {
-    const declared = Number(contentLengthHeader);
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      return null;
-    }
-  }
-  const reader = request.body?.getReader();
-  if (!reader) {
-    const text = await request.text();
-    const encoded = new TextEncoder().encode(text);
-    return encoded.byteLength > maxBytes ? null : text;
-  }
-  const bytes = new Uint8Array(maxBytes);
-  let size = 0;
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    if (size + value.length > maxBytes) {
-      await reader.cancel();
-      return null;
-    }
-    bytes.set(value, size);
-    size += value.length;
-  }
-  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(
-    bytes.subarray(0, size),
-  );
+async function readBoundedUtf8Body(request: Request, maxBytes: number): Promise<string | null> {
+  const bytes = await readBoundedBody(request, maxBytes);
+  return bytes && new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
