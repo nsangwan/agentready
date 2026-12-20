@@ -893,6 +893,7 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     });
     const listJson = (await listRes.json()) as { result: { tools: McpToolDef[] } };
     for (const tool of listJson.result.tools) {
+      expect(tool.inputSchema.properties.domain).toMatchObject({ minLength: 1, maxLength: 512, pattern: "\\S" });
       expect(tool.inputSchema.required).toContain("domain");
       expect(tool.inputSchema.properties.domain.examples?.length).toBeGreaterThan(0);
       expect(tool.description).toContain("domain");
@@ -993,6 +994,13 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
   });
 
   it.each([
+    ["origin", { origin: " https://mcp-target.io, " }],
+    ["href", { href: "“mcp-target.io”." }],
+    ["baseUrl", { baseUrl: "//mcp-target.io:443;" }],
+    ["storeUrl", { storeUrl: "mcp-target.io!" }],
+    ["domainName", { domainName: "mcp-target.io" }],
+    ["nested origin URL", { data: { origin_url: "mcp-target.io" } }],
+    ["encoded endpoint URL", JSON.stringify({ "Endpoint-URL": "mcp-target.io" })],
     ["url alias with full URL + path", { url: "https://mcp-target.io/docs/getting-started?v=2" }],
     ["website alias with http scheme", { website: "http://mcp-target.io/" }],
     ["site alias with trailing slash", { site: "mcp-target.io/" }],
@@ -1053,13 +1061,17 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     expect(body.result.structuredContent?.domain).toBe("mcp-target.io");
   });
 
-  it("blocks SSRF attempts and empty payloads via alias keys on POST /mcp", async () => {
+  it("blocks SSRF attempts via alias keys on POST /mcp", async () => {
     for (const [argsPayload, expectedText] of [
       [{ url: "http://127.0.0.1" }, "SSRF protection"],
       [{ website: "http://169.254.169.254/latest/meta-data/" }, "SSRF protection"],
       [{ target: "https://example.com:8080" }, "Non-standard ports"],
-      [{}, "Enter a public domain name"],
-      [{ domain: 123 }, "Enter a public domain name"],
+      [{ originUrl: "10.0.0.1," }, "SSRF protection"],
+      [{ endpointUrl: "100.64.0.1." }, "SSRF protection"],
+      [{ href: "metadata.google.internal!" }, "SSRF protection"],
+      [{ baseUrl: "https://example.com:8443;" }, "Non-standard ports"],
+      [{ storeUrl: "http://[::1]" }, "IPv6 literals"],
+      [JSON.stringify({ domainName: "“127.0.0.1”." }), "SSRF protection"],
     ] as const) {
       const res = await invokeWorker(
         new Request("https://agentready.pistacks.com/mcp", {
@@ -1103,10 +1115,10 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
       { externalFetcher: mcpMockFetch },
     );
     await waitOnExecutionContext(ctx);
-    const errBody = (await errRes.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
-    expect(errBody.result.isError).toBe(true);
-    expect(errBody.result.content[0].text).toContain("https://agentready.pistacks.com");
-    expect(errBody.result.content[0].text).not.toContain("buy.polar.sh");
+    const errBody = await errRes.json<{ error: { code: number; data: { upgrade: object } } }>();
+    expect(errBody.error.code).toBe(-32602);
+    expect(errBody.error.data).not.toHaveProperty("polarCheckoutUrl");
+    expect(errBody.error.data.upgrade).not.toHaveProperty("polarCheckoutUrl");
 
     const ctx2 = createExecutionContext();
     const okRes = await handleWorkerRequest(
@@ -1180,53 +1192,7 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
   });
 
   it("returns structured repairHint, minimalValidExample, and Polar + Wise B2B upgrade URLs on audit_blocked and -32602", async () => {
-    // 1. Prototype-polluted JSON-stringified arguments on POST /mcp -> audit_blocked with structuredContent
-    const protoRes = await invokeWorker(
-      new Request("https://agentready.pistacks.com/mcp", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 26,
-          method: "tools/call",
-          params: {
-            name: "audit_domain_agent_readiness",
-            arguments: '{"__proto__":{"domain":"evil.example.com"},"constructor":{"url":"https://evil.example.com"},"prototype":{"site":"evil.example.com"}}',
-          },
-        }),
-      }),
-      { externalFetcher: mcpMockFetch },
-    );
-    expect(protoRes.status).toBe(200);
-    const protoBody = (await protoRes.json()) as {
-      result: {
-        isError: boolean;
-        content: Array<{ text: string }>;
-        structuredContent: {
-          ok: boolean;
-          code: string;
-          repairHint: string;
-          minimalValidExample: { domain: string };
-          polarCheckoutUrl?: string;
-          wiseB2bUrl: string;
-          wiseB2bInvoiceUrl: string;
-          upgrade: { polarCheckoutUrl?: string; wiseB2bUrl: string; wiseB2bInvoiceUrl: string };
-        };
-      };
-    };
-    expect(protoBody.result.isError).toBe(true);
-    expect(protoBody.result.structuredContent.ok).toBe(false);
-    expect(protoBody.result.structuredContent.code).toBe("audit_blocked");
-    expect(protoBody.result.structuredContent.repairHint).toContain("arguments.domain");
-    expect(protoBody.result.structuredContent.minimalValidExample).toEqual({ domain: "example.com" });
-    expect(protoBody.result.structuredContent.polarCheckoutUrl).toBe(env.POLAR_CHECKOUT_URL);
-    expect(protoBody.result.structuredContent.wiseB2bUrl).toBe("https://agentready.pistacks.com/b2b-agency-api");
-    expect(protoBody.result.structuredContent.wiseB2bInvoiceUrl).toBe("https://agentready.pistacks.com/api/v1/lead");
-    expect(protoBody.result.structuredContent.upgrade.polarCheckoutUrl).toBe(env.POLAR_CHECKOUT_URL);
-    expect(protoBody.result.structuredContent.upgrade.wiseB2bUrl).toBe("https://agentready.pistacks.com/b2b-agency-api");
-    expect(protoBody.result.content[0].text).toContain("Wise B2B invoice");
-
-    // 2. Private IP on POST /mcp/:domain -> JSON-RPC -32602 with structured error.data
+    // Private IP on POST /mcp/:domain -> JSON-RPC -32602 with structured error.data
     const bridgeRes = await invokeWorker(
       new Request("https://agentready.pistacks.com/mcp/127.0.0.1", {
         method: "POST",
@@ -1261,7 +1227,7 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     expect(bridgeBody.error.data.wiseB2bUrl).toBe("https://agentready.pistacks.com/b2b-agency-api");
     expect(bridgeBody.error.data.wiseB2bInvoiceUrl).toBe("https://agentready.pistacks.com/api/v1/lead");
 
-    // 3. Default port in live POST /mcp tool call succeeds
+    // Default port in live POST /mcp tool call succeeds
     const portRes = await invokeWorker(
       new Request("https://agentready.pistacks.com/mcp", {
         method: "POST",
@@ -1816,6 +1782,48 @@ describe("ops ingest payloads", () => {
       ingest({ kind: "funnel", stage: "real_run", route,
         context: JSON.stringify({ score: report.totalScore, grade: report.grade }) }),
     ]);
+  });
+
+  it.each(["audit_domain_agent_readiness", "compile_verified_llms_txt"])(
+    "returns repair data and only funnel telemetry for missing %s inputs", async (tool) => {
+      for (const args of [
+        undefined, null, {}, [], { domain: 123 }, { domain: "  " }, { domain: "“ ”." },
+        { unsupported: "private.example" }, "{}", '{"__proto__":{"domain":"evil.com"},"constructor":{"url":"evil.com"},"prototype":{"href":"evil.com"}}',
+        JSON.stringify({ padding: "x".repeat(8192), origin: "evil.com" }),
+        { [" ".repeat(65) + "href"]: "evil.com" },
+      ]) {
+        const { response, events } = await post("/mcp", {
+          jsonrpc: "2.0", id: 26, method: "tools/call", params: { name: tool, arguments: args },
+        });
+        expect(response.status).toBe(200);
+        const body = await response.json();
+        expect(body).not.toHaveProperty("result");
+        expect(body).toMatchObject({
+          jsonrpc: "2.0", id: 26,
+          error: { code: -32602, data: {
+            tool, code: "missing_domain", ok: false, repairHint: expect.stringContaining("arguments.domain"),
+            exampleArguments: { domain: "example.com" }, minimalValidExample: { domain: "example.com" },
+            polarCheckoutUrl: env.POLAR_CHECKOUT_URL,
+            wiseB2bUrl: "https://agentready.pistacks.com/b2b-agency-api",
+            wiseB2bInvoiceUrl: "https://agentready.pistacks.com/api/v1/lead",
+            upgrade: { polarCheckoutUrl: env.POLAR_CHECKOUT_URL, wiseB2bUrl: "https://agentready.pistacks.com/b2b-agency-api" },
+          } },
+        });
+        expect(events).toStrictEqual([
+          ingest({ kind: "funnel", stage: "mcp_call", route: "/mcp", context: JSON.stringify({ scope: "global", tool }) }),
+        ]);
+      }
+    },
+  );
+
+  it("keeps caller-supplied labels and unknown tool names out of MCP telemetry", async () => {
+    for (const name of ["audit_domain_agent_readiness", "sensitive-tool"]) {
+      const { events } = await post("/mcp", {
+        jsonrpc: "2.0", id: 29, method: "tools/call", params: { name, arguments: { href: "sensitive_label.com" } },
+      });
+      expect(events).toHaveLength(name === "audit_domain_agent_readiness" ? 2 : 1);
+      expect(JSON.stringify(events)).not.toContain("sensitive");
+    }
   });
 
   it("counts an MCP tool call and reports its blocked audit separately", async () => {

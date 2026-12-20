@@ -102,6 +102,9 @@ export type McpToolDef = {
         description: string;
         default?: string | number | boolean | null;
         examples?: string[];
+        minLength?: number;
+        maxLength?: number;
+        pattern?: string;
       }
     >;
     required?: string[];

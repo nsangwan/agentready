@@ -187,6 +187,8 @@ export const DOMAIN_INPUT_KEYS = [
   "weburl",
   "uri",
   "href",
+  "originUrl",
+  "endpointUrl",
   "link",
   "address",
   "domains",
@@ -240,13 +242,14 @@ function extractDomainInputBounded(input: unknown, depth: number): string {
   if (depth > MAX_EXTRACT_DEPTH || input == null) return "";
 
   if (typeof input === "string") {
+    if (input.length > MAX_JSON_PARSE_CHARS) return "";
     const trimmed = input.trim();
     if (!trimmed) return "";
     const looksJson =
       (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
       (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
       (trimmed.startsWith('"') && trimmed.endsWith('"'));
-    if (looksJson && trimmed.length <= MAX_JSON_PARSE_CHARS) {
+    if (looksJson) {
       try {
         const parsed: unknown = JSON.parse(trimmed);
         if (typeof parsed === "string") {
@@ -278,7 +281,7 @@ function extractDomainInputBounded(input: unknown, depth: number): string {
   const exactMap = new Map<string, unknown>();
   const normalizedMap = new Map<string, unknown>();
   for (const k of ownKeys) {
-    if (DANGEROUS_KEYS.has(k)) continue;
+    if (k.length > 64 || DANGEROUS_KEYS.has(k)) continue;
     if (!Object.prototype.hasOwnProperty.call(input, k)) continue;
     const val = input[k];
     exactMap.set(k, val);
@@ -324,6 +327,8 @@ function unwrapDomainToken(input: string): string {
   let value = input.trim();
   for (let i = 0; i < 4; i += 1) {
     const prev = value;
+    // Strip sentence punctuation before parsing the URL, including outside wrappers.
+    value = value.replace(/[.,;!]+$/, "").trimEnd();
     // Unwrap markdown link: [label](target) or [label](<target> "title")
     const mdLink = /^\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)$/.exec(value);
     if (mdLink) {
@@ -345,6 +350,11 @@ function unwrapDomainToken(input: string): string {
     if (value === prev) break;
   }
   return value;
+}
+
+export function isEmptyDomainToken(input: string): boolean {
+  const trimmed = input.trim();
+  return trimmed.length <= 512 && !unwrapDomainToken(trimmed);
 }
 
 export function normalizeAndValidateDomain(

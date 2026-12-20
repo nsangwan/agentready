@@ -29,7 +29,7 @@ import {
   renderPricingPage,
   escapeHtml,
 } from "./ui";
-import { auditDomain, extractDomainInput, normalizeAndValidateDomain } from "./verifier";
+import { auditDomain, extractDomainInput, isEmptyDomainToken, normalizeAndValidateDomain } from "./verifier";
 
 export { AgentReadyDO };
 
@@ -70,8 +70,7 @@ function buildMcpErrorDetails(
   code: string = "audit_blocked",
 ) {
   const minimalValidExample = { domain: "example.com" };
-  const repairHint =
-    `Pass a public registered domain (no private IPs, localhost, .local/.internal hosts, or non-standard ports) in arguments.domain, e.g. ${JSON.stringify(minimalValidExample)} (aliases like url, site, website, host, hostname, target, or input are also accepted).`;
+  const repairHint = 'Set arguments.domain to a public domain such as "example.com" or an HTTP(S) URL on port 80 or 443.';
   const wiseB2bUrl = `${appOrigin}/b2b-agency-api`;
   const wiseB2bInvoiceUrl = `${appOrigin}/api/v1/lead`;
   const pricingUrl = `${appOrigin}/pricing#upgrade-pro`;
@@ -91,6 +90,7 @@ function buildMcpErrorDetails(
     error,
     repairHint,
     minimalValidExample,
+    exampleArguments: minimalValidExample,
     exampleParams: {
       name: toolName,
       arguments: minimalValidExample,
@@ -234,6 +234,9 @@ const GLOBAL_MCP_TOOLS: McpToolDef[] = [
       properties: {
         domain: {
           type: "string",
+          minLength: 1,
+          maxLength: 512,
+          pattern: "\\S",
           description:
             'Required public domain name or HTTP/HTTPS URL to audit (common aliases such as url, website, site, host, hostname, target, or endpoint are also accepted). Examples: "stripe.com", "https://docs.stripe.com".',
           examples: ["stripe.com", "https://example.com"],
@@ -259,6 +262,9 @@ const GLOBAL_MCP_TOOLS: McpToolDef[] = [
       properties: {
         domain: {
           type: "string",
+          minLength: 1,
+          maxLength: 512,
+          pattern: "\\S",
           description:
             'Required public domain name or HTTP/HTTPS URL to compile into /llms.txt and /.well-known/mcp.json (common aliases such as url, website, site, host, hostname, target, or endpoint are also accepted). Examples: "stripe.com", "https://example.com".',
           examples: ["stripe.com", "https://example.com"],
@@ -784,29 +790,14 @@ function coerceMcpArgsContainer(rawArgs: unknown, depth: number = 0): Record<str
     return {};
   }
   if (typeof rawArgs === "string") {
+    if (rawArgs.length > MCP_ARGS_MAX_JSON_CHARS) return {};
     const trimmed = rawArgs.trim();
     if (!trimmed) return {};
-    if (trimmed.length <= MCP_ARGS_MAX_JSON_CHARS) {
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        if (typeof parsed === "string") {
-          return coerceMcpArgsContainer(parsed, depth + 1);
-        }
-        if (Array.isArray(parsed)) {
-          return { domain: parsed };
-        }
-        if (parsed && typeof parsed === "object") {
-          const proto = Object.getPrototypeOf(parsed);
-          if (proto === Object.prototype || proto === null) {
-            return sanitizePlainObject(parsed as Record<string, unknown>);
-          }
-        }
-        return {};
-      } catch {
-        return { domain: rawArgs };
-      }
+    try {
+      return coerceMcpArgsContainer(JSON.parse(trimmed), depth + 1);
+    } catch {
+      return { domain: rawArgs };
     }
-    return { domain: rawArgs };
   }
   return {};
 }
@@ -886,33 +877,50 @@ async function handleGlobalMcpMessage(
 
   if (msg.method === "tools/call") {
     const toolName = typeof msg.params?.name === "string" ? msg.params.name : "";
-    const args = parseMcpToolArguments(msg.params);
+    const knownTool = toolName === "audit_domain_agent_readiness" || toolName === "compile_verified_llms_txt";
 
     emitTelemetry(ctx, {
       kind: "funnel", stage: "mcp_call", route: "/mcp",
-      context: { scope: "global", tool: safeText(toolName, 80) },
+      context: { scope: "global", tool: knownTool ? toolName : "unknown" },
     }, telemetryFetcher);
 
+    if (!knownTool) {
+      return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool "${toolName}".` } };
+    }
+    const args = parseMcpToolArguments(msg.params);
+    const domainArg = extractDomainInput(args) || extractDomainInput(msg.params);
     const livePolarCheckoutUrl = validatePolarCheckoutUrl(env.POLAR_CHECKOUT_URL);
 
+    if (isEmptyDomainToken(domainArg)) {
+      const message = "A public domain is required.";
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32602,
+          message,
+          data: buildMcpErrorDetails(toolName, message, appOrigin, livePolarCheckoutUrl, "missing_domain"),
+        },
+      };
+    }
+
     if (toolName === "audit_domain_agent_readiness") {
-      const domainArg = extractDomainInput(args) || extractDomainInput(msg.params);
       const res = await executeAndPersistAudit(
         domainArg,
         env,
         resolveProbeFetcher(domainArg, appOrigin, env, ctx, overrideFetcher),
       );
       if (!res.ok) {
+        const reason = res.error.includes('"') ? "Invalid or reserved hostname." : res.error;
         emitTelemetry(ctx, {
           kind: "friction", route: "/mcp", category: "verifier_fail", rule: "audit_blocked",
-          message: res.error, context: { status: res.status, tool: toolName },
+          message: reason, context: { status: res.status, tool: toolName },
         }, telemetryFetcher);
         captureSentryInBackground(ctx, {
           dsn: env.SENTRY_DSN,
           level: "warning",
           route: "POST /mcp#audit_domain_agent_readiness",
-          domain: domainArg,
-          message: `MCP audit failed: ${res.error}`,
+          message: `MCP audit failed: ${reason}`,
           fetcher: telemetryFetcher,
         });
         const errorDetails = buildMcpErrorDetails(
@@ -964,7 +972,6 @@ async function handleGlobalMcpMessage(
     }
 
     if (toolName === "compile_verified_llms_txt") {
-      const domainArg = extractDomainInput(args) || extractDomainInput(msg.params);
       const licenseArg =
         Object.prototype.hasOwnProperty.call(args, "licenseKey") && typeof args.licenseKey === "string"
           ? args.licenseKey
@@ -981,8 +988,7 @@ async function handleGlobalMcpMessage(
           dsn: env.SENTRY_DSN,
           level: "warning",
           route: "POST /mcp#compile_verified_llms_txt",
-          domain: domainArg,
-          message: `MCP compile failed (${res.code}): ${res.error}`,
+          message: `MCP compile failed (${res.code})`,
           extraTags: { code: res.code },
           fetcher: telemetryFetcher,
         });
@@ -1033,12 +1039,6 @@ async function handleGlobalMcpMessage(
         },
       };
     }
-
-    return {
-      jsonrpc: "2.0",
-      id,
-      error: { code: -32601, message: `Unknown tool "${toolName}".` },
-    };
   }
 
   return {
