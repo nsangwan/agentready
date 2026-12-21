@@ -543,9 +543,13 @@ async function activatePolarLicense(request: Request, env: WorkerEnv, fetcher: t
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ key, organization_id: POLAR_ORGANIZATION_ID, benefit_id: POLAR_BENEFIT_ID }),
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(10000),
     });
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel();
+      return unavailable();
+    }
     if (!response.ok) return response.status >= 500 || response.status === 429 ? unavailable() : denied();
     const license = await response.json<{ customer_id?: string; benefit_id: string; status: string; expires_at?: string | null }>();
     if (license?.benefit_id !== POLAR_BENEFIT_ID || license.status !== "granted") return denied();

@@ -1497,6 +1497,23 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     }), { externalFetcher });
   }
 
+  it.each([301, 302, 307, 308])("rejects Polar HTTP %i without following the redirect", async (status) => {
+    const redirects: Array<RequestInit["redirect"]> = [];
+    let cancelled = false;
+    const response = await activate("AGRD-REDIRECT", async (_, init) => {
+      redirects.push(init?.redirect);
+      return new Response(new ReadableStream({ cancel() { cancelled = true; } }), {
+        status, headers: { Location: "https://other.example/validate" },
+      });
+    });
+
+    expect(redirects).toEqual(["manual"]);
+    expect(cancelled).toBe(true);
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({ ok: false, error: "Polar validation is unavailable. Please try again." });
+    expect(response.headers.has("set-cookie")).toBe(false);
+  });
+
   it("validates with Polar and enables Pro only for the session or key holder", async () => {
     const key = "AGRD-ACTIVATE-TEST";
     const response = await activate(" " + key + " ", async (url, init) => {
