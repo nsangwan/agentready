@@ -1,10 +1,12 @@
 import {
   createExecutionContext,
+  runDurableObjectAlarm,
+  runInDurableObject,
   env,
   SELF,
   waitOnExecutionContext,
 } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import registry from "../server.json";
 import { compileAndVerifyBundle } from "../src/compiler";
 import { handleWorkerRequest } from "../src/index";
@@ -1375,6 +1377,39 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     }), { polarSecret: secret });
   }
 
+  it("acknowledges nested product orders without billing_reason and retries Ops independently", async () => {
+    const billing = env.AGENT_DO.getByName("__billing__");
+    await runDurableObjectAlarm(billing);
+    const key = "AGRD-RETRY";
+    const order = { id: "retry", product: { id: product }, license_key: key, metadata: { workspace_id: "ws" } };
+    expect((await deliver("customer.updated", order)).status).toBe(200);
+    expect((await deliver("order.paid", { ...order, product_id: "other" })).status).toBe(200);
+    expect(await runDurableObjectAlarm(billing)).toBe(false);
+    const ops = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue(new Response(null, { status: 202 }));
+    try {
+      expect((await deliver("order.paid", order)).status).toBe(200);
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        expect(await runDurableObjectAlarm(billing)).toBe(true);
+        expect(ops).toHaveBeenCalledTimes(attempt);
+        expect(await billing.verifyLicenseKey(key)).toMatchObject({ data: { valid: true } });
+        await runInDurableObject(billing, async (_, state) => {
+          expect(await state.storage.getAlarm()).toBeGreaterThan(Date.now() + attempt * 60_000 - 1000);
+          state.storage.sql.exec("UPDATE pending_paid SET due = 0");
+        });
+      }
+      await deliver("order.refunded", { id: order.id, product_id: product });
+      expect(await runDurableObjectAlarm(billing)).toBe(true);
+      expect(ops).toHaveBeenCalledTimes(3);
+      expect(await runDurableObjectAlarm(billing)).toBe(false);
+      expect(await billing.verifyLicenseKey(key)).toMatchObject({ data: { valid: false } });
+    } finally {
+      ops.mockRestore();
+    }
+  });
+
   it("rejects oversized deliveries and disallowed methods quietly", async () => {
     expect(await checkDelivery({}, "x".repeat(256 * 1024 + 1))).toEqual({ status: 413, warnings: [] });
     for (const method of ["GET", "HEAD"]) {
@@ -1509,6 +1544,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
 
   it.each([
     [secret, secret],
+    ["clé-秘密", "clé-秘密"],
     ["whsec_" + btoa(secret), secret],
     ["whsec_" + secret, secret],
     ["whsec_" + secret, "whsec_" + secret],
@@ -1523,6 +1559,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
   it("authenticates other products before ignoring them and rejects stale timestamps", async () => {
     expect((await sendStandard(secret, "wrong", "other")).status).toBe(401);
     expect((await sendStandard(secret, secret, product, 301)).status).toBe(401);
+    expect((await sendStandard(secret, secret, product, -301)).status).toBe(401);
     const response = await sendStandard(secret, secret, "other");
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true, ignored: "other_product" });
@@ -2108,13 +2145,34 @@ describe("ops ingest payloads", () => {
       expect(response.status).toBe(200);
       return events;
     }
+    const billing = env.AGENT_DO.getByName("__billing__");
+    // Drain orders queued by earlier tests sharing the billing singleton.
+    await runDurableObjectAlarm(billing);
     expect(await deliver("subscription.active", "sub_ops", 1)).toEqual([]);
     expect(await deliver("order.paid", "", 2)).toEqual([]);
-    const expected = ingest({ kind: "funnel", stage: "checkout_paid", route, context: '{"eventType":"order.paid","status":"active"}' });
-    const results = await Promise.all([deliver("order.paid", "order_a", 3), deliver("order.paid", "order_a", 4)]);
-    expect(results.flat()).toStrictEqual([expected]);
-    expect(await deliver("order.paid", "order_a", 3)).toEqual([]);
-    expect(await deliver("order.paid", "order_b", 5)).toStrictEqual([expected]);
+    expect(await runDurableObjectAlarm(billing)).toBe(false);
+    const ops = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 202 }));
+    try {
+      await Promise.all([deliver("order.paid", "order_a", 3), deliver("order.paid", "order_a", 4)]);
+      expect(await runDurableObjectAlarm(billing)).toBe(true);
+      expect(ops).toHaveBeenCalledTimes(1);
+      const [url, init] = ops.mock.calls[0];
+      expect(url).toBe("https://ops.pistacks.com/v1/event");
+      expect(init).toMatchObject({ method: "POST", redirect: "manual" });
+      expect(new Headers(init?.headers).get("User-Agent")).toBe("AgentReady/1.0");
+      expect(JSON.parse(String(init?.body))).toStrictEqual({
+        app: "agentready", kind: "funnel", stage: "checkout_paid", route, isBot: false,
+        context: '{"eventType":"order.paid","status":"active"}',
+      });
+      await deliver("order.paid", "order_a", 3);
+      await deliver("order.paid", "order_a", 6);
+      expect(await runDurableObjectAlarm(billing)).toBe(false);
+      await deliver("order.paid", "order_b", 5);
+      expect(await runDurableObjectAlarm(billing)).toBe(true);
+      expect(ops).toHaveBeenCalledTimes(2);
+    } finally {
+      ops.mockRestore();
+    }
   });
 
   it.each(["subscription.revoked", "customer.updated"])("does not count %s as a payment", async (type) => {

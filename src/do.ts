@@ -102,6 +102,10 @@ export class AgentReadyDO extends DurableObject<Env> {
         CREATE INDEX IF NOT EXISTS grant_key ON polar_grants(key_hash);
         CREATE INDEX IF NOT EXISTS grant_customer ON polar_grants(customer);
         CREATE TABLE IF NOT EXISTS paid_orders (order_id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS pending_paid (
+          order_id TEXT PRIMARY KEY, due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS pending_paid_due ON pending_paid(due);
         CREATE TABLE IF NOT EXISTS polar_orders (order_id TEXT PRIMARY KEY, subject TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS validated_keys (key_hash TEXT PRIMARY KEY, customer TEXT NOT NULL);
 
@@ -279,8 +283,7 @@ export class AgentReadyDO extends DurableObject<Env> {
     if (!scopedRefund && (!p.productId || p.productId !== this.env.POLAR_PRODUCT_ID)) return ignored;
     const hash = p.key ? await sha256Hex(p.key) : "";
     const sql = this.ctx.storage.sql;
-    // No awaits between deduplication and the final write, including session invalidation.
-    return this.ctx.storage.transactionSync(() => {
+    const result = this.ctx.storage.transactionSync(() => {
       const linked = p.order && sql.exec<{subject: string}>(
         "SELECT subject FROM polar_orders WHERE order_id = ?", p.order).toArray()[0]?.subject;
       if (scopedRefund && !linked) return ignored;
@@ -292,6 +295,7 @@ export class AgentReadyDO extends DurableObject<Env> {
       // A later subscription update can arrive first. Count the order without rolling back the grant.
       const paid = p.active && p.eventType === "order.paid" && !!p.order &&
         sql.exec("INSERT OR IGNORE INTO paid_orders VALUES (?) RETURNING order_id", p.order).toArray().length === 1;
+      if (paid) sql.exec("INSERT INTO pending_paid (order_id, due) VALUES (?, ?)", p.order, Date.now());
       const old = sql.exec<Grant>("SELECT * FROM polar_grants WHERE subject = ?", subject).toArray()[0];
       if (old && (old.changed > p.changed || (!old.active && p.active && old.changed === p.changed))) {
         return { recorded: false, paid };
@@ -308,6 +312,52 @@ export class AgentReadyDO extends DurableObject<Env> {
       }
       return { recorded: true, paid };
     });
+    // Issue the alarm write in the same storage turn as the SQL commit.
+    if (result.paid) await this.schedulePaidAlarm();
+    return result;
+  }
+
+  private async schedulePaidAlarm() {
+    const storage = this.ctx.storage;
+    const next = storage.sql.exec<{ due: number }>(
+      "SELECT due FROM pending_paid ORDER BY due LIMIT 1").toArray()[0];
+    if (next) await storage.setAlarm(next.due + 1000);
+    else await storage.deleteAlarm();
+  }
+
+  async alarm() {
+    const storage = this.ctx.storage;
+    const sql = storage.sql;
+    const batch = sql.exec<{ order_id: string; attempts: number }>(
+      "SELECT order_id, attempts FROM pending_paid WHERE due <= ? ORDER BY due LIMIT 10", Date.now()).toArray();
+    // Keep recovery armed even if the isolate stops during outbound I/O.
+    if (batch.length) await storage.setAlarm(Date.now() + 60_000);
+    for (const { order_id, attempts } of batch) {
+      let status = 0;
+      try {
+        const response = await fetch("https://ops.pistacks.com/v1/event", {
+          method: "POST", redirect: "manual", signal: AbortSignal.timeout(5000),
+          headers: { "Content-Type": "application/json", "User-Agent": "AgentReady/1.0" },
+          body: JSON.stringify({
+            app: "agentready", kind: "funnel", stage: "checkout_paid", isBot: false,
+            route: "/api/webhooks/polar", context: JSON.stringify({ eventType: "order.paid", status: "active" }),
+          }),
+        });
+        status = response.status;
+        void response.body?.cancel().catch(() => {});
+      } catch {
+        // A network failure leaves the order pending, independent of its grant.
+      }
+      if (status >= 200 && status < 300) {
+        sql.exec("DELETE FROM pending_paid WHERE order_id = ?", order_id);
+      } else {
+        const delay = Math.min(60, 2 ** attempts) * 60_000;
+        sql.exec("UPDATE pending_paid SET due = ?, attempts = attempts + 1 WHERE order_id = ?",
+          Date.now() + delay, order_id);
+        console.warn("checkout_paid delivery deferred", { status, attempt: attempts + 1, delay });
+      }
+    }
+    await this.schedulePaidAlarm();
   }
 
   private grant(hash: string, customer: string, domain?: string) {

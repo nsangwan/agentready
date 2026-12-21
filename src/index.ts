@@ -166,7 +166,7 @@ type TelemetryEvent = {
   route: string;
   context: Record<string, string | number>;
 } & (
-  | { kind: "funnel"; stage: "mcp_call" | "sample_run" | "real_run" | "upgrade_click" | "lead_intent" | "checkout_paid" }
+  | { kind: "funnel"; stage: "mcp_call" | "sample_run" | "real_run" | "upgrade_click" | "lead_intent" }
   | { kind: "friction"; category: "verifier_fail" | "billing"; rule: string; message: string }
   | { kind: "error"; errorName: string; message: string; stack: string }
 );
@@ -1756,9 +1756,10 @@ async function routeRequest(
       const str = (value: unknown) => typeof value === "string" ? value.trim() : "";
       const field = (obj: unknown, name: string) =>
         obj && typeof obj === "object" ? str((obj as Record<string, unknown>)[name]) : "";
-      const productId = str(d.product_id ?? eventPayload.product_id);
+      const productIds = [str(d.product_id), str(eventPayload.product_id), field(d.product, "id")].filter(Boolean);
+      const productId = productIds[0] || "";
       const refund = ["refund.created", "refund.updated"].includes(eventType) && d.status === "succeeded";
-      if ((!productId && !refund) || (productId && productId !== env.POLAR_PRODUCT_ID)) {
+      if ((!productId && !refund) || productIds.some(id => id !== env.POLAR_PRODUCT_ID)) {
         return jsonResponse({ ok: true, ignored: "other_product" });
       }
       const isPayment = eventType === "subscription.active" || eventType === "order.paid";
@@ -1782,7 +1783,7 @@ async function routeRequest(
       const eventId = request.headers.get("webhook-signature")?.trim()
         ? request.headers.get("webhook-id")!
         : "body:" + btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", rawBody))));
-      const { recorded, paid } = await env.AGENT_DO.getByName("__billing__").recordBillingEntitlement({
+      const { recorded } = await env.AGENT_DO.getByName("__billing__").recordBillingEntitlement({
         eventId, eventType, productId, active, domain: cleanDomain,
         key: refund || (licenseOnly && active) ? "" : key,
         customer: refund ? "" : str(d.customer_id) || field(d.customer, "id"),
@@ -1791,12 +1792,6 @@ async function routeRequest(
         expires: Number.isFinite(expires) ? expires : 0,
         changed: Number.isFinite(changed) ? changed : Date.now(),
       });
-      if (paid) {
-        emitTelemetry(ctx, {
-          kind: "funnel", stage: "checkout_paid", route: path,
-          context: { eventType, status },
-        }, fetcher);
-      }
       if (licenseOnly) return jsonResponse({ ok: true, mode: "license_key_activation" });
       return jsonResponse({
         ok: true,
