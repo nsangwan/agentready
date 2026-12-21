@@ -5,7 +5,7 @@ import {
   handleConfigRequest,
   handleIntentRequest,
   handleLeadRequest,
-  validatePolarCheckoutUrl,
+  livePolarTarget,
 } from "./conversion";
 import { AgentReadyDO, FREE_MONTHLY_COMPILE_CAP } from "./do";
 import { captureSentryInBackground } from "./sentry";
@@ -48,7 +48,7 @@ type FetcherOverride = {
 
 const INDEXNOW_KEY = "a6e774ead72026f192b4c8d1e3a5f092";
 
-function proUpgrade(domain: string, appOrigin: string, livePolarCheckoutUrl: string | null) {
+function proUpgrade(domain: string, appOrigin: string, checkoutLink: string | null) {
   return {
     plan: "AgentReady Pro ($99/mo)",
     hostedMcpBridgeUrl: `${appOrigin}/mcp/${domain}`,
@@ -57,8 +57,8 @@ function proUpgrade(domain: string, appOrigin: string, livePolarCheckoutUrl: str
       "Weekly drift alerts across all 25 rules",
       "Unlimited self-verified /llms.txt and /.well-known/mcp.json compilations across company domains",
     ],
-    ...(livePolarCheckoutUrl
-      ? { checkoutUrl: livePolarCheckoutUrl }
+    ...(checkoutLink
+      ? { checkoutUrl: checkoutLink }
       : { pricingUrl: `${appOrigin}/pricing#upgrade-pro` }),
   };
 }
@@ -67,7 +67,7 @@ function buildMcpErrorDetails(
   toolName: "audit_domain_agent_readiness" | "compile_verified_llms_txt",
   error: string,
   appOrigin: string,
-  livePolarCheckoutUrl: string | null,
+  checkoutLink: string | null,
   code: string = "audit_blocked",
 ) {
   const minimalValidExample = { domain: "example.com" };
@@ -78,11 +78,12 @@ function buildMcpErrorDetails(
   const upgrade: Record<string, string> = {
     plan: "AgentReady Pro ($99/mo)",
     pricingUrl,
+    checkoutUrl: appOrigin + "/checkout/pro",
     wiseB2bUrl,
     wiseB2bInvoiceUrl,
   };
-  if (livePolarCheckoutUrl) {
-    upgrade.polarCheckoutUrl = livePolarCheckoutUrl;
+  if (checkoutLink) {
+    upgrade.polarCheckoutUrl = checkoutLink;
   }
   return {
     ok: false as const,
@@ -98,10 +99,11 @@ function buildMcpErrorDetails(
     },
     docsUrl: `${appOrigin}/docs`,
     workbenchUrl: appOrigin,
-    ...(livePolarCheckoutUrl ? { polarCheckoutUrl: livePolarCheckoutUrl } : {}),
+    ...(checkoutLink ? { polarCheckoutUrl: checkoutLink } : {}),
     wiseB2bUrl,
     wiseB2bInvoiceUrl,
     upgrade,
+    _meta: { upgrade },
   };
 }
 
@@ -110,9 +112,9 @@ function formatMcpToolError(
   toolName: "audit_domain_agent_readiness" | "compile_verified_llms_txt",
   error: string,
   appOrigin: string,
-  livePolarCheckoutUrl: string | null,
+  checkoutLink: string | null,
 ): string {
-  const details = buildMcpErrorDetails(toolName, error, appOrigin, livePolarCheckoutUrl);
+  const details = buildMcpErrorDetails(toolName, error, appOrigin, checkoutLink);
   const example = JSON.stringify(details.exampleParams);
   const parts = [
     `${prefix}: ${error}`,
@@ -120,8 +122,8 @@ function formatMcpToolError(
     `Example valid params: ${example}.`,
     `Workbench & docs: ${appOrigin}`,
   ];
-  if (livePolarCheckoutUrl) {
-    parts.push(`AgentReady Pro ($99/mo): ${livePolarCheckoutUrl}`);
+  if (checkoutLink) {
+    parts.push(`AgentReady Pro ($99/mo): ${checkoutLink}`);
   }
   parts.push(`Wise B2B invoice (USD/EUR/GBP/CAD): ${details.wiseB2bUrl} (API: POST ${details.wiseB2bInvoiceUrl})`);
   return parts.join(" ");
@@ -308,7 +310,7 @@ function buildOwnRobotsTxt(appOrigin: string): string {
   ].join("\n");
 }
 
-function buildOwnLlmsTxt(appOrigin: string, livePolarCheckoutUrl: string | null): string {
+function buildOwnLlmsTxt(appOrigin: string, checkoutLink: string | null): string {
   return [
     "# AgentReady",
     "",
@@ -324,9 +326,9 @@ function buildOwnLlmsTxt(appOrigin: string, livePolarCheckoutUrl: string | null)
     `- [Bulk audits for agencies and DevRel](${appOrigin}/b2b-agency-api): REST and MCP workflows for 20–200 domains.`,
     ...comparisons.map(({ label, path }) => `- [${label}](${appOrigin}${path}): Compare all 25 readiness rules.`),
     `- [AgentReady Pro Pricing](${appOrigin}/pricing): Free unlimited 25-rule domain audits (3 free compilations/month) and $99/mo Pro continuous compilation and hosted MCP tier.`,
-    ...(livePolarCheckoutUrl
+    ...(checkoutLink
       ? [
-          `- [Upgrade to AgentReady Pro ($99/mo)](${livePolarCheckoutUrl}): Direct Polar checkout for hosted Streamable HTTP MCP bridges, weekly drift alerts, and unlimited compilations.`,
+          `- [Upgrade to AgentReady Pro ($99/mo)](${checkoutLink}): Direct Polar checkout for hosted Streamable HTTP MCP bridges, weekly drift alerts, and unlimited compilations.`,
         ]
       : []),
     "",
@@ -348,7 +350,7 @@ function buildOwnLlmsTxt(appOrigin: string, livePolarCheckoutUrl: string | null)
 
 function buildOwnServerCard(
   appOrigin: string,
-  livePolarCheckoutUrl: string | null,
+  checkoutLink: string | null,
 ): Record<string, unknown> {
   const mcpEndpoint = `${appOrigin}/mcp`;
   return {
@@ -380,12 +382,12 @@ function buildOwnServerCard(
       llmsTxt: `${appOrigin}/llms.txt`,
       openApi: `${appOrigin}/openapi.json`,
     },
-    ...(livePolarCheckoutUrl
+    ...(checkoutLink
       ? {
           pricing: {
             freeTier: "Unlimited 25-rule domain audits + 3 free compilations/month",
             proPlan: "AgentReady Pro ($99/mo)",
-            checkoutUrl: livePolarCheckoutUrl,
+            checkoutUrl: checkoutLink,
           },
         }
       : {}),
@@ -888,20 +890,22 @@ async function handleGlobalMcpMessage(
     }
     const args = parseMcpToolArguments(msg.params);
     const domainArg = extractDomainInput(args) || extractDomainInput(msg.params);
-    const livePolarCheckoutUrl = validatePolarCheckoutUrl(env.POLAR_CHECKOUT_URL);
+    const checkoutLink = livePolarTarget(env.POLAR_CHECKOUT_URL) ? appOrigin + "/checkout/pro" : null;
 
     if (toolName === "compile_verified_llms_txt" && args.licenseKey !== undefined && typeof args.licenseKey !== "string") {
       return { jsonrpc: "2.0", id, error: { code: -32602, message: "licenseKey must be a string." } };
     }
-    if (isEmptyDomainToken(domainArg)) {
-      const message = "A public domain is required.";
+    const validation = normalizeAndValidateDomain(domainArg);
+    if (!validation.ok && !validation.blocked) {
+      const missing = isEmptyDomainToken(domainArg);
+      const message = missing ? "A public domain is required." : validation.error;
       return {
         jsonrpc: "2.0",
         id,
         error: {
           code: -32602,
           message,
-          data: buildMcpErrorDetails(toolName, message, appOrigin, livePolarCheckoutUrl, "missing_domain"),
+          data: buildMcpErrorDetails(toolName, message, appOrigin, checkoutLink, missing ? "missing_domain" : "invalid_domain"),
         },
       };
     }
@@ -917,7 +921,7 @@ async function handleGlobalMcpMessage(
           "audit_domain_agent_readiness",
           res.error,
           appOrigin,
-          livePolarCheckoutUrl,
+          checkoutLink,
           "audit_blocked",
         );
         return {
@@ -933,7 +937,7 @@ async function handleGlobalMcpMessage(
                   "audit_domain_agent_readiness",
                   res.error,
                   appOrigin,
-                  livePolarCheckoutUrl,
+                  checkoutLink,
                 ),
               },
             ],
@@ -943,7 +947,7 @@ async function handleGlobalMcpMessage(
       }
       const summary = {
         domain: res.report.domain,
-        proUpgrade: proUpgrade(res.report.domain, appOrigin, livePolarCheckoutUrl),
+        proUpgrade: proUpgrade(res.report.domain, appOrigin, checkoutLink),
         totalScore: res.report.totalScore,
         grade: res.report.grade,
         scorecardUrl: `${appOrigin}/audit/${res.report.domain}`,
@@ -986,7 +990,7 @@ async function handleGlobalMcpMessage(
           "compile_verified_llms_txt",
           res.error,
           appOrigin,
-          livePolarCheckoutUrl,
+          checkoutLink,
           res.code,
         );
         return {
@@ -1002,7 +1006,7 @@ async function handleGlobalMcpMessage(
                   "compile_verified_llms_txt",
                   res.error,
                   appOrigin,
-                  livePolarCheckoutUrl,
+                  checkoutLink,
                 ),
               },
             ],
@@ -1013,7 +1017,7 @@ async function handleGlobalMcpMessage(
       const payload = {
         domain: res.bundle.domain,
         tier: res.bundle.tier,
-        proUpgrade: proUpgrade(res.bundle.domain, appOrigin, livePolarCheckoutUrl),
+        proUpgrade: proUpgrade(res.bundle.domain, appOrigin, checkoutLink),
         beforeScore: res.bundle.beforeScore,
         afterScore: res.bundle.afterScore,
         scoreDelta: res.bundle.scoreDelta,
@@ -1203,7 +1207,7 @@ export async function handleWorkerRequest(
   }
 
   const get = new Request(request, { method: "GET" });
-  const response = await routeRequest(get, env, ctx, overrides);
+  const response = await routeRequest(get, env, ctx, overrides, true);
   return new Response(null, response);
 }
 
@@ -1212,6 +1216,7 @@ async function routeRequest(
   env: WorkerEnv,
   ctx: ExecutionContext,
   overrides?: FetcherOverride,
+  isHead = false,
 ): Promise<Response> {
   const fetcher = overrides?.externalFetcher ?? fetch;
   const url = new URL(request.url);
@@ -1226,20 +1231,23 @@ async function routeRequest(
   };
   const method = request.method.toUpperCase();
   const appOrigin = (env.APP_ORIGIN || `${url.protocol}//${url.host}`).replace(/\/$/, "");
-  const livePolarCheckoutUrl = validatePolarCheckoutUrl(env.POLAR_CHECKOUT_URL);
-  const polarCheckoutUrl = livePolarCheckoutUrl ?? `${appOrigin}/pricing#upgrade-pro`;
+  const target = livePolarTarget(env.POLAR_CHECKOUT_URL);
+  const polarCheckoutUrl = appOrigin + "/checkout/pro";
+  const checkoutLink = target ? polarCheckoutUrl : null;
   const probeFetcherFor = (rawDom: string) =>
     resolveProbeFetcher(rawDom, appOrigin, env, ctx, overrides?.externalFetcher);
 
   function finishMcp(msg: JsonRpcRequest, response: Record<string, unknown>, bridge?: string) {
     const result = response.result as Record<string, unknown> | undefined;
-    if (!result || result.isError || msg.method === "ping") return response;
+    if (!result || msg.method === "ping") return response;
     result._meta = { upgrade: {
       plan: "AgentReady Pro ($99/mo)", monthlyUsd: 99, freeMonthlyCompiles: FREE_MONTHLY_COMPILE_CAP,
       pricingUrl: appOrigin + "/pricing#upgrade-pro",
-      ...(livePolarCheckoutUrl ? { polarCheckoutUrl: livePolarCheckoutUrl, checkoutUrl: appOrigin + "/checkout/pro" } : {}),
+      checkoutUrl: polarCheckoutUrl,
+      ...(checkoutLink ? { polarCheckoutUrl: checkoutLink } : {}),
       wiseB2bUrl: appOrigin + "/b2b-agency-api", wiseB2bInvoiceUrl: appOrigin + "/api/v1/lead",
     } };
+    if (result.isError) return response;
     const domain = bridge || (result.structuredContent as { domain?: string })?.domain;
     if (msg.method === "tools/call" && domain && !/(^|\.)(example\.(com|org|net)|pistacks\.com|preps\.in)$/.test(domain)) {
       track({ kind: "funnel", stage: "mcp_call", route: bridge ? "/mcp/:domain" : "/mcp",
@@ -1260,9 +1268,27 @@ async function routeRequest(
 
   try {
     if (method === "GET" && /^\/(?:api\/)?checkout(?:\/(?:pro|monthly|pro-monthly|agentready-pro))?\/?$/.test(path)) {
-      return livePolarCheckoutUrl?.startsWith("https://buy.polar.sh/")
-        ? Response.redirect(livePolarCheckoutUrl, 307)
-        : jsonResponse({ ok: false, error: "Checkout unavailable." }, 503);
+      if (!target) {
+        if (path.startsWith("/api/") || !request.headers.get("accept")?.includes("text/html")) {
+          return jsonResponse({ ok: false, error: "Checkout unavailable.", wiseB2bUrl: appOrigin + "/b2b-agency-api" }, 503);
+        }
+        return htmlResponse(renderLayout({
+          polarCheckoutUrl, currentPath: path, canonicalUrl: polarCheckoutUrl,
+          title: "Request a Wise B2B invoice | AgentReady",
+          description: "Request an invoice for AgentReady Pro.",
+          bodyHtml: `<section class="card"><h1>Pay by Wise B2B invoice</h1>
+            <p>Card checkout is temporarily unavailable. Request an invoice for AgentReady Pro ($99/month) in USD, EUR, GBP or CAD.</p>
+            <div class="pro-actions"><button type="button" class="btn btn-sig" data-open-wise-modal="1" data-wise-plan="pro">Request Wise B2B invoice</button>
+            <a class="btn btn-sec" href="/pricing">Back to pricing</a></div></section>`,
+        }));
+      }
+      const speculative = ["purpose", "sec-purpose", "x-purpose", "x-moz"].some(
+        name => /prefetch|prerender/i.test(request.headers.get(name) ?? ""),
+      );
+      if (!isHead && !speculative && !/bot|spider|crawler|preview/i.test(request.headers.get("user-agent") ?? "")) {
+        track({ kind: "funnel", stage: "upgrade_click", route: path, context: { tier: "pro" } });
+      }
+      return new Response(null, { status: 307, headers: { Location: target, "Cache-Control": "no-store" } });
     }
 
     // 1. Static / Self-Agent-Readiness Discovery Endpoints
@@ -1285,7 +1311,7 @@ async function routeRequest(
     }
 
     if (method === "GET" && path === "/llms.txt") {
-      return new Response(buildOwnLlmsTxt(appOrigin, livePolarCheckoutUrl), {
+      return new Response(buildOwnLlmsTxt(appOrigin, checkoutLink), {
         status: 200,
         headers: {
           "Content-Type": "text/markdown; charset=utf-8",
@@ -1296,7 +1322,7 @@ async function routeRequest(
     }
 
     if (method === "GET" && path === "/.well-known/mcp/server-card.json") {
-      return jsonResponse(buildOwnServerCard(appOrigin, livePolarCheckoutUrl), 200, {
+      return jsonResponse(buildOwnServerCard(appOrigin, checkoutLink), 200, {
         "Cache-Control": "public, max-age=1800",
       });
     }
@@ -1400,7 +1426,7 @@ async function routeRequest(
           "audit_domain_agent_readiness",
           validated.error,
           appOrigin,
-          livePolarCheckoutUrl,
+          checkoutLink,
           "audit_blocked",
         );
         return jsonResponse(
@@ -1756,7 +1782,7 @@ async function routeRequest(
       const eventId = request.headers.get("webhook-signature")?.trim()
         ? request.headers.get("webhook-id")!
         : "body:" + btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", rawBody))));
-      const recorded = await env.AGENT_DO.getByName("__billing__").recordBillingEntitlement({
+      const { recorded, paid } = await env.AGENT_DO.getByName("__billing__").recordBillingEntitlement({
         eventId, eventType, productId, active, domain: cleanDomain,
         key: refund || (licenseOnly && active) ? "" : key,
         customer: refund ? "" : str(d.customer_id) || field(d.customer, "id"),
@@ -1765,11 +1791,11 @@ async function routeRequest(
         expires: Number.isFinite(expires) ? expires : 0,
         changed: Number.isFinite(changed) ? changed : Date.now(),
       });
-      if (isPayment && active && recorded) {
-        track({
+      if (paid) {
+        emitTelemetry(ctx, {
           kind: "funnel", stage: "checkout_paid", route: path,
           context: { eventType, status },
-        });
+        }, fetcher);
       }
       if (licenseOnly) return jsonResponse({ ok: true, mode: "license_key_activation" });
       return jsonResponse({

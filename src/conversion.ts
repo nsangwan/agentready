@@ -51,8 +51,15 @@ export function validatePolarCheckoutUrl(value: unknown): string | null {
   }
 }
 
-export function getPublicConfig(env: { POLAR_CHECKOUT_URL?: unknown }) {
-  const proCheckoutUrl = validatePolarCheckoutUrl(env.POLAR_CHECKOUT_URL);
+export function livePolarTarget(value: unknown): string | null {
+  const target = validatePolarCheckoutUrl(value);
+  return target?.startsWith("https://buy.polar.sh/") ? target : null;
+}
+
+export function getPublicConfig(env: ConversionEnv) {
+  const proCheckoutUrl = livePolarTarget(env.POLAR_CHECKOUT_URL)
+    ? (env.APP_ORIGIN || "https://agentready.pistacks.com").replace(/\/$/, "") + "/checkout/pro"
+    : null;
   return {
     ok: true as const,
     checkout: {
@@ -86,6 +93,7 @@ export type ConversionTelemetryEvent =
 export type ConversionTelemetryEmitter = (event: ConversionTelemetryEvent) => void;
 
 type ConversionEnv = {
+  APP_ORIGIN?: string;
   POLAR_CHECKOUT_URL?: unknown;
   INTAKE_EMAIL?: SendEmail;
   INTAKE_LIMIT?: RateLimit;

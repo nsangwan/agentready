@@ -105,7 +105,7 @@ describe("Conversion API: validatePolarCheckoutUrl & /api/v1/config", () => {
     }
   });
 
-  it("returns live Polar checkout URL and supported currencies on GET and HEAD /api/v1/config", async () => {
+  it("returns first-party checkout URL and supported currencies on GET and HEAD /api/v1/config", async () => {
     const getRes = await SELF.fetch("https://agentready.pistacks.com/api/v1/config");
     expect(getRes.status).toBe(200);
     expect(getRes.headers.get("Cache-Control")).toBe("no-store");
@@ -118,7 +118,7 @@ describe("Conversion API: validatePolarCheckoutUrl & /api/v1/config", () => {
     expect(body).toEqual({
       ok: true,
       checkout: {
-        pro: "https://buy.polar.sh/polar_cl_1fmaBRsouwWWV63Cnj7PH6WjH7gncyPkGtsPM1SE7ps",
+        pro: "https://agentready.pistacks.com/checkout/pro",
       },
       currencies: [...BILLING_CURRENCIES],
       billing: {
@@ -518,8 +518,8 @@ describe("Conversion UI wiring: checkout=success, Wise modal, /api/v1/config, an
       }
       expect(html).toContain('data-polar-checkout="1"');
       expect(html).toContain('data-open-wise-modal="1"');
-      expect(html).toContain('fetch("/api/v1/config"');
-      expect(html).toContain("/api/v1/intent");
+      expect(html).not.toContain("buy.polar.sh");
+      expect(html).not.toContain("/api/v1/intent");
       expect(html).toContain("/api/v1/lead");
       // Ensure zero double-counting: no data-ops-upgrade, no /api/v1/telemetry, body-scoped listener with stopPropagation, and internal/webdriver suppression.
       expect(html).not.toContain("/api/v1/telemetry");
@@ -528,8 +528,8 @@ describe("Conversion UI wiring: checkout=success, Wise modal, /api/v1/config, an
       expect(html).toContain("ev.stopPropagation()");
       expect(html).toContain("navigator.webdriver");
       expect(html).toContain('localStorage.getItem("pistack_internal")');
-      expect(html).toContain('location.search.indexOf("internal=1")');
-      expect(html).toContain("hydratePolarLinks(tpl.content, proUrl)");
+      expect(html).toContain('new URLSearchParams(location.search).get("internal")');
+      expect(html).toContain('href="https://agentready.pistacks.com/checkout/pro"');
 
       // Parse every inline <script> (excluding JSON-LD and external scripts) to guarantee valid JS syntax.
       const scriptMatches = html.matchAll(/<script>([\s\S]*?)<\/script>/g);
@@ -542,10 +542,10 @@ describe("Conversion UI wiring: checkout=success, Wise modal, /api/v1/config, an
     },
   );
 
-  it("hydrates #pro-template clones in runFlow on the workbench home page", async () => {
+  it("routes #pro-template clones through first-party checkout on the workbench home page", async () => {
     const res = await SELF.fetch("https://agentready.pistacks.com/");
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain("window.__agentReadyHydratePolar(panel, window.__agentReadyProUrl)");
+    expect(html).toMatch(/<template id="pro-template">[\s\S]*?href="https:\/\/agentready.pistacks.com\/checkout\/pro"[^>]+data-polar-checkout/);
   });
 });

@@ -104,7 +104,7 @@ export function isIpLiteral(host: string): boolean {
   return false;
 }
 
-export function validatePublicHostname(rawHost: string): { ok: true; hostname: string } | { ok: false; error: string } {
+export function validatePublicHostname(rawHost: string): { ok: true; hostname: string } | { ok: false; error: string; blocked?: true } {
   const hostname = rawHost.trim().toLowerCase().replace(/\.$/, "");
   if (!hostname) {
     return { ok: false, error: "Domain cannot be empty." };
@@ -113,20 +113,20 @@ export function validatePublicHostname(rawHost: string): { ok: true; hostname: s
     return { ok: false, error: "Domain exceeds maximum 253-character DNS length." };
   }
   if (hostname.includes("[") || hostname.includes("]") || hostname.includes(":")) {
-    return { ok: false, error: "IPv6 literals and port suffixes are blocked; provide a public registered domain." };
+    return { ok: false, blocked: true, error: "IPv6 literals and port suffixes are blocked; provide a public registered domain." };
   }
   if (isIpLiteral(hostname)) {
     if (isPrivateOrReservedIpv4(hostname)) {
-      return { ok: false, error: "Private, loopback, link-local, and CGNAT IP literals are blocked (SSRF protection)." };
+      return { ok: false, blocked: true, error: "Private, loopback, link-local, and CGNAT IP literals are blocked (SSRF protection)." };
     }
-    return { ok: false, error: "Raw IP literals are blocked; provide a public registered domain name." };
+    return { ok: false, blocked: true, error: "Raw IP literals are blocked; provide a public registered domain name." };
   }
   if (BLOCKED_EXACT_HOSTS.has(hostname)) {
-    return { ok: false, error: `Reserved internal hostname "${hostname}" is blocked (SSRF protection).` };
+    return { ok: false, blocked: true, error: `Reserved internal hostname "${hostname}" is blocked (SSRF protection).` };
   }
   for (const suffix of BLOCKED_SUFFIXES) {
     if (hostname.endsWith(suffix)) {
-      return { ok: false, error: `Internal or rebinding domain suffix "${suffix}" is blocked (SSRF protection).` };
+      return { ok: false, blocked: true, error: `Internal or rebinding domain suffix "${suffix}" is blocked (SSRF protection).` };
     }
   }
   const labels = hostname.split(".");
@@ -359,7 +359,7 @@ export function isEmptyDomainToken(input: string): boolean {
 
 export function normalizeAndValidateDomain(
   rawInput: string,
-): { ok: true; domain: string; originUrl: string } | { ok: false; error: string } {
+): { ok: true; domain: string; originUrl: string } | { ok: false; error: string; blocked?: true } {
   if (typeof rawInput !== "string") {
     return { ok: false, error: "Domain input must be a string." };
   }
@@ -399,10 +399,10 @@ export function normalizeAndValidateDomain(
     return { ok: false, error: "Only HTTP and HTTPS protocols are permitted." };
   }
   if (parsed.username || parsed.password) {
-    return { ok: false, error: "URLs containing embedded credentials are blocked." };
+    return { ok: false, blocked: true, error: "URLs containing embedded credentials are blocked." };
   }
   if (parsed.port && parsed.port !== "443" && parsed.port !== "80") {
-    return { ok: false, error: "Non-standard ports are blocked; public web endpoints must listen on 443 or 80." };
+    return { ok: false, blocked: true, error: "Non-standard ports are blocked; public web endpoints must listen on 443 or 80." };
   }
 
   const hostCheck = validatePublicHostname(parsed.hostname);

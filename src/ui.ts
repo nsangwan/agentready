@@ -447,59 +447,16 @@ export function renderLayout(opts: LayoutOptions): string {
         });
       }
 
-      function hydratePolarLinks(root, proUrl) {
-        if (!root || typeof root.querySelectorAll !== "function") return;
-        const valid = typeof proUrl === "string" && /^https:\\/\\/(?:buy|sandbox)\\.polar\\.sh\\//.test(proUrl);
-        root.querySelectorAll('[data-polar-checkout="1"]').forEach(function(el) {
-          if (valid) {
-            el.setAttribute("href", proUrl);
-            el.setAttribute("target", "_blank");
-            el.setAttribute("rel", "noopener");
-            el.removeAttribute("data-polar-unavailable");
-          } else {
-            el.setAttribute("data-polar-unavailable", "1");
-          }
-        });
-      }
-      window.__agentReadyHydratePolar = hydratePolarLinks;
-      window.__agentReadyConfigLoaded = false;
-      window.__agentReadyProUrl = null;
-
-      fetch("/api/v1/config", { headers: { Accept: "application/json" } })
-        .then(function(r) { return r.ok ? r.json() : null; })
-        .then(function(cfg) {
-          if (!cfg || !cfg.ok) return;
-          const proUrl = cfg.checkout && typeof cfg.checkout.pro === "string" ? cfg.checkout.pro : null;
-          window.__agentReadyConfigLoaded = true;
-          window.__agentReadyProUrl = proUrl;
-          hydratePolarLinks(document, proUrl);
+      // Keep internal visits out of the server-side redirect counter, including template clones.
+      try {
+        if (navigator.webdriver || localStorage.getItem("pistack_internal") === "1" ||
+            new URLSearchParams(location.search).get("internal") === "1") {
           const tpl = document.getElementById("pro-template");
-          if (tpl && tpl.content) hydratePolarLinks(tpl.content, proUrl);
-        })
-        .catch(function() {});
-
-      function recordUpgradeClick(el) {
-        var isInternal = false;
-        try {
-          isInternal = Boolean(navigator.webdriver) ||
-            localStorage.getItem("pistack_internal") === "1" ||
-            location.search.indexOf("internal=1") !== -1;
-        } catch {}
-        if (isInternal) return;
-        const tier = el.getAttribute("data-upgrade-tier") || "pro";
-        const source = el.getAttribute("data-upgrade-cta") || "ui";
-        const payload = JSON.stringify({ action: "upgrade_click", tier: tier, source: source });
-        if (navigator.sendBeacon) {
-          navigator.sendBeacon("/api/v1/intent", new Blob([payload], { type: "application/json" }));
-        } else {
-          fetch("/api/v1/intent", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: payload,
-            keepalive: true,
-          }).catch(function() {});
+          for (const root of [document, tpl && tpl.content]) {
+            if (root) root.querySelectorAll("[data-polar-checkout]").forEach(link => link.search = "?internal=1");
+          }
         }
-      }
+      } catch {}
 
       document.body.addEventListener("click", function(ev) {
         var wiseBtn = ev.target && ev.target.closest ? ev.target.closest("[data-open-wise-modal]") : null;
@@ -509,18 +466,7 @@ export function renderLayout(opts: LayoutOptions): string {
           return;
         }
         var up = ev.target && ev.target.closest ? ev.target.closest("[data-upgrade-cta]") : null;
-        if (up) {
-          var href = up.getAttribute("href") || "";
-          if (/^https:\\/\\/(?:buy|sandbox)\\.polar\\.sh\\//.test(href) || up.getAttribute("data-polar-checkout") === "1") {
-            ev.stopPropagation();
-          }
-          recordUpgradeClick(up);
-          if (up.getAttribute("data-polar-unavailable") === "1") {
-            ev.preventDefault();
-            openWiseModal(up);
-            return;
-          }
-        }
+        if (up) ev.stopPropagation();
         var cp = ev.target && ev.target.closest ? ev.target.closest("[data-copy-target]") : null;
         if (cp) {
           var id = cp.getAttribute("data-copy-target");
@@ -889,9 +835,6 @@ export function renderHomePage(opts: {
             if (wiseTrigger) wiseTrigger.setAttribute("data-wise-domain", rep.domain);
             var upCta = panel.querySelector("[data-upgrade-cta]");
             if (upCta) upCta.setAttribute("data-upgrade-cta", bun ? "post-compile-workbench" : "post-audit-workbench");
-            if (window.__agentReadyConfigLoaded && window.__agentReadyHydratePolar) {
-              window.__agentReadyHydratePolar(panel, window.__agentReadyProUrl);
-            }
             var card = mount.firstElementChild;
             card.insertBefore(panel, card.querySelector("#wb-llms")?.parentElement || null);
             if (mount.getBoundingClientRect().top > window.innerHeight / 2) {

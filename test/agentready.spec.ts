@@ -591,7 +591,7 @@ describe("3. AI llms.txt + Hosted MCP Compiler, Self-Verifier & Quotas", () => {
     const body = (await cappedRes.json()) as { ok: boolean; code: string; upgradeUrl: string };
     expect(body.ok).toBe(false);
     expect(body.code).toBe("QUOTA_EXCEEDED");
-    expect(body.upgradeUrl).toContain("buy.polar.sh/polar_cl_1fmaBRsouwWWV63Cnj7PH6WjH7gncyPkGtsPM1SE7ps");
+    expect(body.upgradeUrl).toBe("https://agentready.pistacks.com/checkout/pro");
   });
 
   it.each(["agentready.pistacks.com", "agentready.preps.in"])("%s rejects SSRF inputs on POST /api/v1/audit and POST /api/v1/compile with HTTP 400", async (host) => {
@@ -627,7 +627,7 @@ describe("4. Public Scorecards, Dynamic SVG Badges & Leaderboard UI", () => {
     expect(html).toContain('href="https://pistacks.com"');
     expect(html).toContain("hello@pistacks.com");
     expect(html).toContain('src="https://ops.pistacks.com/beacon.js" data-app="agentready"');
-    expect(html).toContain("https://buy.polar.sh/polar_cl_1fmaBRsouwWWV63Cnj7PH6WjH7gncyPkGtsPM1SE7ps");
+    expect(html).toContain("https://agentready.pistacks.com/checkout/pro");
     for (const domain of ["stripe.com", "linear.app", "cloudflare.com", "vercel.com", "supabase.com", "polar.sh"]) {
       expect(html).toContain(`data-sample-domain="${domain}"`);
     }
@@ -798,14 +798,14 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
           plan: "AgentReady Pro ($99/mo)",
           hostedMcpBridgeUrl: "https://agentready.pistacks.com/mcp/mcp-target.io",
           deliverables: [expect.stringContaining("Streamable HTTP"), expect.stringContaining("25 rules"), expect.stringContaining("Unlimited")],
-          checkoutUrl: env.POLAR_CHECKOUT_URL,
+          checkoutUrl: "https://agentready.pistacks.com/checkout/pro",
         },
       });
     }
     const page = await SELF.fetch("https://agentready.pistacks.com/audit/mcp-target.io");
     const html = await page.text();
     expect(html).toContain('id="compiled-llms-code"');
-    expect(html).toContain(`href="${env.POLAR_CHECKOUT_URL}" data-upgrade-cta="post-audit-scorecard"`);
+    expect(html).toContain(`href="https://agentready.pistacks.com/checkout/pro" data-upgrade-cta="post-audit-scorecard"`);
     expect(compileBody.result.structuredContent.afterScore).toBe(96);
     expect(compileBody.result.structuredContent.hostedMcpEndpoint).toBe(
       "https://agentready.pistacks.com/mcp/mcp-target.io",
@@ -1098,7 +1098,7 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
       expect(body.result.content[0].text).toContain(expectedText);
       expect(body.result.content[0].text).toContain('{"name":"audit_domain_agent_readiness","arguments":{"domain":"example.com"}}');
       expect(body.result.content[0].text).toContain("https://agentready.pistacks.com");
-      expect(body.result.content[0].text).toContain(env.POLAR_CHECKOUT_URL);
+      expect(body.result.content[0].text).toContain("https://agentready.pistacks.com/checkout/pro");
     }
   });
 
@@ -1229,7 +1229,7 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     expect(bridgeBody.error.data.code).toBe("audit_blocked");
     expect(bridgeBody.error.data.repairHint).toContain("arguments.domain");
     expect(bridgeBody.error.data.minimalValidExample).toEqual({ domain: "example.com" });
-    expect(bridgeBody.error.data.polarCheckoutUrl).toBe(env.POLAR_CHECKOUT_URL);
+    expect(bridgeBody.error.data.polarCheckoutUrl).toBe("https://agentready.pistacks.com/checkout/pro");
     expect(bridgeBody.error.data.wiseB2bUrl).toBe("https://agentready.pistacks.com/b2b-agency-api");
     expect(bridgeBody.error.data.wiseB2bInvoiceUrl).toBe("https://agentready.pistacks.com/api/v1/lead");
 
@@ -1374,6 +1374,43 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
       method: "POST", body, headers: { "x-polar-signature": await signHmacHex(secret, body) },
     }), { polarSecret: secret });
   }
+
+  it("rejects oversized deliveries and disallowed methods quietly", async () => {
+    expect(await checkDelivery({}, "x".repeat(256 * 1024 + 1))).toEqual({ status: 413, warnings: [] });
+    for (const method of ["GET", "HEAD"]) {
+      expect((await invokeWorker(new Request(webhookUrl, { method }))).status).toBe(405);
+    }
+  });
+
+  it("counts a checkout GET once and ignores HEAD, speculative requests and bots", async () => {
+    const events: unknown[] = [];
+    for (const init of [{ method: "HEAD" }, { headers: { purpose: "prefetch" } },
+      { headers: { "sec-purpose": "prefetch;prerender" } }, { headers: { "user-agent": "Googlebot" } }, {}] as RequestInit[]) {
+      const res = await invokeWorker(new Request(origin + "/checkout/pro", init), {
+        externalFetcher: async (_, options) => {
+          events.push(JSON.parse(String(options?.body)));
+          return new Response(null, { status: 202 });
+        },
+      });
+      expect(res.status).toBe(307);
+      expect(events).toHaveLength(Object.keys(init).length ? 0 : 1);
+    }
+    expect(events[0]).toMatchObject({ stage: "upgrade_click", route: "/checkout/pro" });
+  });
+
+  it("offers a Wise invoice to browsers and JSON 503 to API clients without a checkout", async () => {
+    for (const [path, accept, status] of [
+      ["/checkout/pro", "text/html", 200], ["/checkout/pro", "application/json", 503], ["/api/checkout/pro", "text/html", 503],
+    ] as const) {
+      const ctx = createExecutionContext();
+      const res = await handleWorkerRequest(new Request(origin + path, { headers: { accept } }),
+        { ...env, POLAR_CHECKOUT_URL: "" as Env["POLAR_CHECKOUT_URL"] }, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(status);
+      if (status === 503) expect(await res.json()).toMatchObject({ ok: false });
+      else expect(await res.text()).toMatch(/Request Wise B2B invoice[\s\S]+Back to pricing/);
+    }
+  });
 
   it.each(["/checkout/pro", "/api/checkout/pro", "/checkout/pro-monthly", "/api/checkout/monthly"])(
     "redirects %s only to the configured Polar checkout", async path => {
@@ -1717,7 +1754,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     expect(llmsText).toContain("https://agentready.pistacks.com/.well-known/mcp/server-card.json");
     expect(llmsText).toContain("audit_domain_agent_readiness");
     expect(llmsText).toContain("compile_verified_llms_txt");
-    expect(llmsText).toContain(env.POLAR_CHECKOUT_URL);
+    expect(llmsText).toContain("https://agentready.pistacks.com/checkout/pro");
 
     const card = await SELF.fetch("https://agentready.pistacks.com/.well-known/mcp/server-card.json");
     expect(card.status).toBe(200);
@@ -1737,7 +1774,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
       type: "streamable-http",
       endpoint: "https://agentready.pistacks.com/mcp",
     });
-    expect(cardJson.pricing?.checkoutUrl).toBe(env.POLAR_CHECKOUT_URL);
+    expect(cardJson.pricing?.checkoutUrl).toBe("https://agentready.pistacks.com/checkout/pro");
     expect(cardJson.tools.map((t) => t.name)).toEqual([
       "audit_domain_agent_readiness",
       "compile_verified_llms_txt",
@@ -1968,16 +2005,28 @@ describe("ops ingest payloads", () => {
           error: { code: -32602, data: {
             tool, code: "missing_domain", ok: false, repairHint: expect.stringContaining("arguments.domain"),
             exampleArguments: { domain: "example.com" }, minimalValidExample: { domain: "example.com" },
-            polarCheckoutUrl: env.POLAR_CHECKOUT_URL,
+            polarCheckoutUrl: "https://agentready.pistacks.com/checkout/pro",
             wiseB2bUrl: "https://agentready.pistacks.com/b2b-agency-api",
             wiseB2bInvoiceUrl: "https://agentready.pistacks.com/api/v1/lead",
-            upgrade: { polarCheckoutUrl: env.POLAR_CHECKOUT_URL, wiseB2bUrl: "https://agentready.pistacks.com/b2b-agency-api" },
+            upgrade: { polarCheckoutUrl: "https://agentready.pistacks.com/checkout/pro", wiseB2bUrl: "https://agentready.pistacks.com/b2b-agency-api" },
           } },
         });
         expect(events).toEqual([]);
       }
     },
   );
+
+  it.each(["audit_domain_agent_readiness", "compile_verified_llms_txt"])("rejects malformed %s arguments before telemetry", async name => {
+    for (const domain of ["bad domain", "foo", "https://", "invalid_label.com", "x".repeat(513)]) {
+      const { response, events } = await post("/mcp", {
+        jsonrpc: "2.0", id: 27, method: "tools/call", params: { name, arguments: { domain } },
+      });
+      expect(await response.json()).toMatchObject({ error: { code: -32602, data: {
+        repairHint: expect.any(String), _meta: { upgrade: { checkoutUrl: "https://agentready.pistacks.com/checkout/pro" } },
+      } } });
+      expect(events).toEqual([]);
+    }
+  });
 
   it("keeps caller-supplied labels and unknown tool names out of MCP telemetry", async () => {
     for (const name of ["audit_domain_agent_readiness", "sensitive-tool"]) {
@@ -2008,7 +2057,7 @@ describe("ops ingest payloads", () => {
     const results = await response.json<unknown[]>();
     expect(results).toHaveLength(4);
     for (const result of results) expect(result).toMatchObject({ result: { _meta: { upgrade: {
-      monthlyUsd: 99, freeMonthlyCompiles: 3, polarCheckoutUrl: env.POLAR_CHECKOUT_URL,
+      monthlyUsd: 99, freeMonthlyCompiles: 3, polarCheckoutUrl: "https://agentready.pistacks.com/checkout/pro",
       wiseB2bInvoiceUrl: env.APP_ORIGIN + "/api/v1/lead",
     } } } });
     expect(events).toHaveLength(1);
@@ -2044,19 +2093,28 @@ describe("ops ingest payloads", () => {
     ]);
   });
 
-  it("counts a signed activation as checkout_paid without customer details", async () => {
+  it("counts each signed paid order once across delivery IDs, independently of user agent", async () => {
     const route = "/api/webhooks/polar";
-    const body = { type: "subscription.active", data: { id: "sub_ops", product_id: env.POLAR_PRODUCT_ID, customer: { email: "customer@example.org" } } };
-    const signature = await signHmacHex(polarSecret, JSON.stringify(body));
-    const { response, events } = await post(route, body, { "x-polar-signature": `sha256=${signature}` });
-    expect(response.status).toBe(200);
-    expect(events).toStrictEqual([
-      ingest({ kind: "funnel", stage: "checkout_paid", route, context: '{"eventType":"subscription.active","status":"active"}' }),
-    ]);
-
-    const retry = await post(route, body, { "x-polar-signature": `sha256=${signature}` });
-    expect(retry.response.status).toBe(200);
-    expect(retry.events).toStrictEqual([]);
+    async function deliver(type: string, id: string, attempt: number) {
+      const timestamp = type === "subscription.active" ? "2026-12-20T01:00:00Z" : "2026-12-20T00:00:00Z";
+      const body = { type, timestamp, data: { id, product_id: env.POLAR_PRODUCT_ID, subscription_id: "sub_ops",
+        customer: { email: "customer@example.org" } } };
+      const ts = Math.floor(Date.now() / 1000);
+      const delivery = "ops-" + attempt;
+      const sig = await signHmacBase64(polarSecret, delivery + "." + ts + "." + JSON.stringify(body));
+      const { response, events } = await post(route, body, {
+        "user-agent": "curl/8", "webhook-id": delivery, "webhook-timestamp": String(ts), "webhook-signature": "v1," + sig,
+      });
+      expect(response.status).toBe(200);
+      return events;
+    }
+    expect(await deliver("subscription.active", "sub_ops", 1)).toEqual([]);
+    expect(await deliver("order.paid", "", 2)).toEqual([]);
+    const expected = ingest({ kind: "funnel", stage: "checkout_paid", route, context: '{"eventType":"order.paid","status":"active"}' });
+    const results = await Promise.all([deliver("order.paid", "order_a", 3), deliver("order.paid", "order_a", 4)]);
+    expect(results.flat()).toStrictEqual([expected]);
+    expect(await deliver("order.paid", "order_a", 3)).toEqual([]);
+    expect(await deliver("order.paid", "order_b", 5)).toStrictEqual([expected]);
   });
 
   it.each(["subscription.revoked", "customer.updated"])("does not count %s as a payment", async (type) => {

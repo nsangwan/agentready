@@ -101,6 +101,7 @@ export class AgentReadyDO extends DurableObject<Env> {
         );
         CREATE INDEX IF NOT EXISTS grant_key ON polar_grants(key_hash);
         CREATE INDEX IF NOT EXISTS grant_customer ON polar_grants(customer);
+        CREATE TABLE IF NOT EXISTS paid_orders (order_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS polar_orders (order_id TEXT PRIMARY KEY, subject TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS validated_keys (key_hash TEXT PRIMARY KEY, customer TEXT NOT NULL);
 
@@ -271,24 +272,30 @@ export class AgentReadyDO extends DurableObject<Env> {
   async recordBillingEntitlement(p: {
     eventId: string; eventType: string; productId: string; key: string; customer: string;
     subscription: string; order: string; domain: string; active: boolean; expires: number; changed: number;
-  }): Promise<boolean> {
+  }): Promise<{ recorded: boolean; paid: boolean }> {
+    const ignored = { recorded: false, paid: false };
     // Polar refund objects omit product_id. Only follow an already scoped order.
     const scopedRefund = !p.productId && !p.active && p.eventType.startsWith("refund.") && p.order;
-    if (!scopedRefund && (!p.productId || p.productId !== this.env.POLAR_PRODUCT_ID)) return false;
+    if (!scopedRefund && (!p.productId || p.productId !== this.env.POLAR_PRODUCT_ID)) return ignored;
     const hash = p.key ? await sha256Hex(p.key) : "";
     const sql = this.ctx.storage.sql;
     // No awaits between deduplication and the final write, including session invalidation.
     return this.ctx.storage.transactionSync(() => {
       const linked = p.order && sql.exec<{subject: string}>(
         "SELECT subject FROM polar_orders WHERE order_id = ?", p.order).toArray()[0]?.subject;
-      if (scopedRefund && !linked) return false;
+      if (scopedRefund && !linked) return ignored;
       if (!sql.exec("INSERT OR IGNORE INTO webhook_events VALUES (?, ?, ?)",
-        p.eventId, p.eventType, new Date().toISOString()).rowsWritten) return false;
+        p.eventId, p.eventType, new Date().toISOString()).rowsWritten) return ignored;
       const subject = linked || (p.subscription ? "sub:" + p.subscription : p.order ? "order:" + p.order : hash && "key:" + hash);
-      if (!subject) return true;
+      if (!subject) return { recorded: true, paid: false };
       if (p.order) sql.exec("INSERT OR IGNORE INTO polar_orders VALUES (?, ?)", p.order, subject);
+      // A later subscription update can arrive first. Count the order without rolling back the grant.
+      const paid = p.active && p.eventType === "order.paid" && !!p.order &&
+        sql.exec("INSERT OR IGNORE INTO paid_orders VALUES (?) RETURNING order_id", p.order).toArray().length === 1;
       const old = sql.exec<Grant>("SELECT * FROM polar_grants WHERE subject = ?", subject).toArray()[0];
-      if (old && (old.changed > p.changed || (!old.active && p.active && old.changed === p.changed))) return false;
+      if (old && (old.changed > p.changed || (!old.active && p.active && old.changed === p.changed))) {
+        return { recorded: false, paid };
+      }
       // An unassigned renewal must never promote a key supplied only on a revocation.
       const key = hash || (old?.active || !p.active ? old?.key_hash : "") || "";
       const customer = p.customer || old?.customer || "";
@@ -299,7 +306,7 @@ export class AgentReadyDO extends DurableObject<Env> {
         sql.exec(`DELETE FROM pro_sessions WHERE key_hash = ? OR key_hash IN
           (SELECT key_hash FROM validated_keys WHERE customer = ? AND customer != '')`, key, customer);
       }
-      return true;
+      return { recorded: true, paid };
     });
   }
 
