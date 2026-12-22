@@ -1,3 +1,4 @@
+import { priceFeedback, runRecorder, syntheticInput } from "./evals";
 import { readBoundedBody } from "./body";
 import registry from "../server.json";
 import { buildHostedMcpTools, compileAndVerifyBundle, searchBundleKnowledge } from "./compiler";
@@ -35,6 +36,7 @@ import { auditDomain, extractDomainInput, isEmptyDomainToken, normalizeAndValida
 export { AgentReadyDO };
 
 type WorkerEnv = Env & {
+  OPS_EVAL_INGEST_TOKEN?: string;
   POLAR_WEBHOOK_SECRET?: string;
   SENTRY_DSN?: string;
   INTAKE_EMAIL?: SendEmail;
@@ -1203,7 +1205,12 @@ export async function handleWorkerRequest(
   }
 
   if (request.method !== "HEAD") {
-    return routeRequest(request, env, ctx, overrides);
+    const response = await routeRequest(request, env, ctx, overrides);
+    if (request.method === "GET" && new URL(request.url).origin !== registry.websiteUrl &&
+        response.headers.get("content-type")?.startsWith("text/html")) {
+      return new HTMLRewriter().on('script[data-app="agentready"]', { element(el) { el.remove(); } }).transform(response);
+    }
+    return response;
   }
 
   const get = new Request(request, { method: "GET" });
@@ -1237,6 +1244,9 @@ async function routeRequest(
   const probeFetcherFor = (rawDom: string) =>
     resolveProbeFetcher(rawDom, appOrigin, env, ctx, overrides?.externalFetcher);
 
+  if (path === "/api/price-feedback") return priceFeedback(request, env.OPS_EVAL_INGEST_TOKEN, env.INTAKE_LIMIT, fetcher);
+  const recordRun = runRecorder(request, telemetryAllowed ? env.OPS_EVAL_INGEST_TOKEN : undefined, ctx, fetcher);
+
   function finishMcp(msg: JsonRpcRequest, response: Record<string, unknown>, bridge?: string) {
     const result = response.result as Record<string, unknown> | undefined;
     if (!result || msg.method === "ping") return response;
@@ -1250,6 +1260,9 @@ async function routeRequest(
     if (result.isError) return response;
     const domain = bridge || (result.structuredContent as { domain?: string })?.domain;
     if (msg.method === "tools/call" && domain && !/(^|\.)(example\.(com|org|net)|pistacks\.com|preps\.in)$/.test(domain)) {
+      if (!syntheticInput(msg.params)) {
+        recordRun(domain, result.structuredContent as object, String(msg.params?.name), parseMcpToolArguments(msg.params));
+      }
       track({ kind: "funnel", stage: "mcp_call", route: bridge ? "/mcp/:domain" : "/mcp",
         context: { scope: bridge ? "domain_bridge" : "global", tool: String(msg.params?.name) } });
     }
@@ -1576,6 +1589,7 @@ async function routeRequest(
       let rawDomain = "";
       let isBrowserForm = false;
       let sample = false;
+      let skipEval = false;
 
       if (ct.includes("application/x-www-form-urlencoded") || ct.includes("multipart/form-data")) {
         const fd = await request.formData();
@@ -1583,12 +1597,14 @@ async function routeRequest(
         for (const [k, v] of fd.entries()) {
           if (typeof v === "string" && !(k in formObj)) formObj[k] = v;
         }
+        skipEval = syntheticInput(formObj);
         rawDomain = extractDomainInput(formObj);
         isBrowserForm = !(request.headers.get("accept") || "").includes("application/json");
       } else {
         try {
           const body = (await request.json()) as Record<string, unknown> | null;
-          sample = Boolean(body && typeof body === "object" && !Array.isArray(body) && body.source === "sample");
+          sample = body?.source === "sample";
+          skipEval = syntheticInput(body);
           rawDomain = extractDomainInput(body);
         } catch {
           return jsonResponse({ ok: false, error: "Invalid JSON request body." }, 400);
@@ -1617,6 +1633,7 @@ async function routeRequest(
         context: { score: result.report.totalScore, grade: result.report.grade },
       });
 
+      if (!skipEval) recordRun(result.report.domain, result.report);
       if (isBrowserForm) {
         return Response.redirect(`${appOrigin}/audit/${encodeURIComponent(result.report.domain)}`, 303);
       }
@@ -1687,6 +1704,9 @@ async function routeRequest(
         );
       }
 
+      if (!syntheticInput(body)) recordRun(compiled.report.domain, {
+        totalScore: compiled.report.totalScore, rules: compiled.report.rules, afterScore: compiled.bundle.afterScore,
+      });
       track({
         kind: "funnel", stage: "real_run", route: path,
         context: {
