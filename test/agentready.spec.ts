@@ -1403,6 +1403,9 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
       await deliver("order.refunded", { id: order.id, product_id: product });
       expect(await runDurableObjectAlarm(billing)).toBe(true);
       expect(ops).toHaveBeenCalledTimes(3);
+      const keys = ops.mock.calls.map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"));
+      expect(keys[0]).toMatch(/^agentready:checkout_paid:[a-f0-9]{64}$/);
+      expect(new Set(keys).size).toBe(1);
       expect(await runDurableObjectAlarm(billing)).toBe(false);
       expect(await billing.verifyLicenseKey(key)).toMatchObject({ data: { valid: false } });
     } finally {
@@ -1417,20 +1420,52 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     }
   });
 
-  it("counts a checkout GET once and ignores HEAD, speculative requests and bots", async () => {
-    const events: unknown[] = [];
-    for (const init of [{ method: "HEAD" }, { headers: { purpose: "prefetch" } },
-      { headers: { "sec-purpose": "prefetch;prerender" } }, { headers: { "user-agent": "Googlebot" } }, {}] as RequestInit[]) {
-      const res = await invokeWorker(new Request(origin + "/checkout/pro", init), {
-        externalFetcher: async (_, options) => {
-          events.push(JSON.parse(String(options?.body)));
-          return new Response(null, { status: 202 });
-        },
-      });
+  const navigation = {
+    "sec-fetch-mode": "navigate", "sec-fetch-dest": "document", "sec-fetch-user": "?1",
+    "user-agent": "Mozilla/5.0", accept: "text/html",
+  };
+
+  it.each(["/checkout/pro", "/api/checkout/monthly"])("redirects passive requests silently on %s", async path => {
+    const externalFetcher = vi.fn(async () => new Response(null, { status: 202 }));
+    for (const init of [
+      {}, { headers: { "user-agent": "MCPClient/1.0" } },
+      { method: "HEAD", headers: navigation },
+      ...[
+        { purpose: "prefetch" }, { "sec-purpose": "prefetch;prerender" },
+        { "user-agent": "Googlebot" }, { "user-agent": "HeadlessChrome" },
+        { "user-agent": "" }, { "user-agent": "MCPClient/1.0" },
+        { "sec-fetch-user": "" }, { "sec-fetch-mode": "cors" }, { "sec-fetch-dest": "iframe" },
+        { "x-pistack-internal": "1" },
+      ].map(extra => ({ headers: { ...navigation, ...extra } })),
+    ] as RequestInit[]) {
+      const res = await invokeWorker(new Request(origin + path, init), { externalFetcher });
       expect(res.status).toBe(307);
-      expect(events).toHaveLength(Object.keys(init).length ? 0 : 1);
+      expect(res.headers.has("set-cookie")).toBe(false);
     }
-    expect(events[0]).toMatchObject({ stage: "upgrade_click", route: "/checkout/pro" });
+    expect(externalFetcher).not.toHaveBeenCalled();
+  });
+
+  it("counts one activated checkout across aliases during the 30-second cookie window", async () => {
+    const events: unknown[] = [];
+    const click = (path: string, cookie: string) => invokeWorker(new Request(origin + path, {
+      headers: { ...navigation, cookie },
+    }), {
+      externalFetcher: async (_, options) => {
+        events.push(JSON.parse(String(options?.body)));
+        return new Response(null, { status: 202 });
+      },
+    });
+    const first = await click("/checkout/pro", "other=1");
+    expect(first.status).toBe(307);
+    const cookie = first.headers.get("set-cookie")!;
+    expect(cookie).toBe("__Host-agentready-upgrade=1; Max-Age=30; Path=/; Secure; HttpOnly; SameSite=Lax");
+    const repeat = await click("/api/checkout/pro", "other=1; " + cookie.split(";")[0]);
+    expect(repeat.status).toBe(307);
+    expect(repeat.headers.get("location")).toBe(first.headers.get("location"));
+    expect(repeat.headers.has("set-cookie")).toBe(false);
+    expect(events).toEqual([expect.objectContaining({ stage: "upgrade_click", route: "/checkout/pro" })]);
+    await click("/api/checkout/pro", "other=1");
+    expect(events).toHaveLength(2);
   });
 
   it("offers a Wise invoice to browsers and JSON 503 to API clients without a checkout", async () => {
@@ -2170,6 +2205,8 @@ describe("ops ingest payloads", () => {
       await deliver("order.paid", "order_b", 5);
       expect(await runDurableObjectAlarm(billing)).toBe(true);
       expect(ops).toHaveBeenCalledTimes(2);
+      expect(new Headers(ops.mock.calls[1][1]?.headers).get("Idempotency-Key"))
+        .not.toBe(new Headers(init?.headers).get("Idempotency-Key"));
     } finally {
       ops.mockRestore();
     }

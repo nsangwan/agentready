@@ -1285,10 +1285,19 @@ async function routeRequest(
       const speculative = ["purpose", "sec-purpose", "x-purpose", "x-moz"].some(
         name => /prefetch|prerender/i.test(request.headers.get(name) ?? ""),
       );
-      if (!isHead && !speculative && !/bot|spider|crawler|preview/i.test(request.headers.get("user-agent") ?? "")) {
+      // MCP discovery exposes the same link. Only count user-activated document navigations.
+      const navigation = request.headers.get("sec-fetch-user") === "?1" &&
+        request.headers.get("sec-fetch-mode") === "navigate" &&
+        request.headers.get("sec-fetch-dest") === "document";
+      const agent = request.headers.get("user-agent")?.trim();
+      const duplicate = /(?:^|;\s*)__Host-agentready-upgrade=1(?:;|$)/.test(request.headers.get("cookie") ?? "");
+      const headers = new Headers({ Location: target, "Cache-Control": "no-store" });
+      if (telemetryAllowed && !isHead && !speculative && navigation && !duplicate && agent &&
+          !/bot|spider|crawler|preview|headless|mcpclient|python-requests|wget\//i.test(agent)) {
         track({ kind: "funnel", stage: "upgrade_click", route: path, context: { tier: "pro" } });
+        headers.set("Set-Cookie", "__Host-agentready-upgrade=1; Max-Age=30; Path=/; Secure; HttpOnly; SameSite=Lax");
       }
-      return new Response(null, { status: 307, headers: { Location: target, "Cache-Control": "no-store" } });
+      return new Response(null, { status: 307, headers });
     }
 
     // 1. Static / Self-Agent-Readiness Discovery Endpoints

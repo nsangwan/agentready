@@ -337,7 +337,10 @@ export class AgentReadyDO extends DurableObject<Env> {
       try {
         const response = await fetch("https://ops.pistacks.com/v1/event", {
           method: "POST", redirect: "manual", signal: AbortSignal.timeout(5000),
-          headers: { "Content-Type": "application/json", "User-Agent": "AgentReady/1.0" },
+          headers: {
+            "Content-Type": "application/json", "User-Agent": "AgentReady/1.0",
+            "Idempotency-Key": "agentready:checkout_paid:" + await sha256Hex(order_id),
+          },
           body: JSON.stringify({
             app: "agentready", kind: "funnel", stage: "checkout_paid", isBot: false,
             route: "/api/webhooks/polar", context: JSON.stringify({ eventType: "order.paid", status: "active" }),
