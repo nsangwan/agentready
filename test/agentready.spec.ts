@@ -676,7 +676,7 @@ describe("4. Public Scorecards, Dynamic SVG Badges & Leaderboard UI", () => {
     const res = await SELF.fetch("https://agentready.pistacks.com/");
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain('href="https://pistacks.com"');
+    expect(html).toContain('href="https://hub.pistacks.com"');
     expect(html).toContain("hello@pistacks.com");
     expect(html).toContain('src="https://ops.pistacks.com/beacon.js" data-app="agentready"');
     expect(html).toContain("https://agentready.pistacks.com/checkout/pro");
@@ -745,7 +745,7 @@ describe("4. Public Scorecards, Dynamic SVG Badges & Leaderboard UI", () => {
       const res = await SELF.fetch(`https://agentready.pistacks.com${route}`);
       expect(res.status, `Route ${route}`).toBe(200);
       const html = await res.text();
-      expect(html).toContain('href="https://pistacks.com"');
+      expect(html).toContain('href="https://hub.pistacks.com"');
     expect(html).toContain("hello@pistacks.com");
     expect(html).toContain('src="https://ops.pistacks.com/beacon.js" data-app="agentready"');
     }

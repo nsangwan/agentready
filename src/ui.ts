@@ -231,7 +231,7 @@ export function renderLayout(opts: LayoutOptions): string {
         <span>AgentReady</span>
       </a>
       <nav class="nav" aria-label="Primary navigation">
-        ${navLink("/", "Audit Workbench")}
+        ${navLink("/", "Site Audit")}
         ${navLink("/leaderboard", "Benchmark")}
         ${navLink("/b2b-agency-api", "Agencies")}
         ${navLink("/docs", "MCP & API Docs")}
@@ -244,7 +244,7 @@ export function renderLayout(opts: LayoutOptions): string {
     <section id="checkout-success-banner" class="checkout-banner" role="status" aria-live="polite" hidden>
       <div>
         <strong>AgentReady Pro payment received</strong>
-        <p style="margin:.35rem 0 0;color:var(--ink-2)">Check your Polar receipt email for your <code>AGRD-</code> license key, then activate it below to unlock 500 monthly compilations, 2M Workers AI tokens, and hosted <code>/mcp/:domain</code> bridges.</p>
+        <p style="margin:.35rem 0 0;color:var(--ink-2)">Check your Polar receipt email for your <code>AGRD-</code> license key, then activate it below to unlock 500 monthly updates, weekly score monitoring, and hosted <code>/mcp/:domain</code> bridges.</p>
       </div>
       <button type="button" id="checkout-success-dismiss" class="btn btn-sec">Dismiss</button>
     </section>
@@ -310,17 +310,15 @@ export function renderLayout(opts: LayoutOptions): string {
   </dialog>
   <footer class="ftr">
     <div class="wrap ftr-in">
-      <div>AgentReady verifies 25 deterministic crawler, SSR, llms.txt, JSON-LD, and Streamable HTTP MCP rules for B2B domains.<br>We keep scrubbed run diagnostics for 30 days to improve audit accuracy.</div>
+      <div>AgentReady verifies 25 automated crawler, SSR, llms.txt, JSON-LD, and Streamable HTTP MCP rules for B2B domains.<br>We keep scrubbed run diagnostics for 30 days to improve audit accuracy.</div>
       <div>
-        <a href="/llms.txt">llms.txt</a>
-        <a href="/.well-known/mcp.json">mcp.json</a>
-        <a href="/openapi.json">openapi.json</a>
+        <a href="/docs">API Specs</a>
         <a href="/docs">Documentation</a>
         <a href="/pricing">Pricing</a>
         <a href="/purchases">Your purchases</a>
         <a href="/privacy">Privacy</a>
         <a href="/terms">Terms</a>
-        <a href="https://pistacks.com">PiStacks</a>
+        <a href="https://hub.pistacks.com">by PiStack</a>
       </div>
     </div>
   </footer>
@@ -664,7 +662,7 @@ export const diagnostics = [
 
 function offer(tier: "agency" | "fix-pack", placement: string) {
   const pack = tier === "fix-pack";
-  return `<div class="upgrade-choice"><a class="btn ${pack ? "btn-sig" : "btn-sec"}" href="https://agentready.pistacks.com/checkout/${tier}" data-polar-checkout="1" data-upgrade-tier="${tier}" data-upgrade-cta="${placement}">${pack ? "Get the $19 Fix-Pack · One-time" : "Monitor 25 domains · $29/mo"}</a>${feedback}</div>`;
+  return `<div class="upgrade-choice"><a class="btn ${pack ? "btn-sig" : "btn-sec"}" href="https://agentready.pistacks.com/checkout/${tier}" data-polar-checkout="1" data-upgrade-tier="${tier}" data-upgrade-cta="${placement}">${pack ? "Get the $19 Fix-Pack · One-time" : "Monitor 25 domains · $29/mo"}</a>${placement === "header" ? "" : feedback}</div>`;
 }
 
 function packPanel() {
@@ -762,28 +760,28 @@ export function renderHomePage(opts: {
     </section>` : `
 
     <section class="card" aria-labelledby="pillars-heading">
-      <h2 id="pillars-heading">Five deterministic verification pillars totaling 100 points</h2>
-      <p style="margin-top:0;color:var(--ink-2)">Every check inspects real HTTP headers, byte ratios, RFC 9309 crawler rules, and JSON/XML ASTs within a 6-second bounded edge fetch—zero guessed scores or synthetic LLM hallucinations.</p>
+      <h2 id="pillars-heading">Five live verification pillars totaling 100 points</h2>
+      <p style="margin-top:0;color:var(--ink-2)">Every check inspects live HTTP responses, server-rendered HTML, crawler rules, and structured metadata in about 6 seconds.</p>
       <div class="grid-5">
         <div class="card" style="padding:1rem;border-radius:10px">
           <h3 style="font-size:1rem">AI Crawler Access <span class="num">(20 pts)</span></h3>
-          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Verifies <code>/robots.txt</code> reachability, explicit <code>GPTBot</code>, <code>OAI-SearchBot</code>, <code>ClaudeBot</code>, and <code>PerplexityBot</code> grants, plus <code>Sitemap:</code> index pointers (<code>AR-01..05</code>).</p>
+          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Verifies <code>/robots.txt</code> reachability, explicit <code>GPTBot</code>, <code>OAI-SearchBot</code>, <code>ClaudeBot</code>, and <code>PerplexityBot</code> grants, plus <code>Sitemap:</code> index pointers.</p>
         </div>
         <div class="card" style="padding:1rem;border-radius:10px">
           <h3 style="font-size:1rem">SSR &amp; Content Signal <span class="num">(20 pts)</span></h3>
-          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Measures raw server-rendered visible text-to-HTML ratio (<code>&gt;= 8%</code> vs empty CSR shells), semantic <code>&lt;h1&gt;</code>/<code>&lt;main&gt;</code> landmarks, and canonical URLs (<code>AR-06..10</code>).</p>
+          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Measures raw server-rendered visible text-to-HTML ratio (<code>&gt;= 8%</code> vs empty CSR shells), semantic <code>&lt;h1&gt;</code>/<code>&lt;main&gt;</code> landmarks, and canonical URLs.</p>
         </div>
         <div class="card" style="padding:1rem;border-radius:10px">
           <h3 style="font-size:1rem">llms.txt Standard <span class="num">(25 pts)</span></h3>
-          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Rejects HTML soft-404s and checks strict Markdown H1 title, <code>&gt; Summary</code> blockquote, H2 sections, absolute links, and <code>&lt; 32 KB</code> context size (<code>AR-11..16</code>).</p>
+          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Rejects HTML soft-404s and checks strict Markdown H1 title, <code>&gt; Summary</code> blockquote, H2 sections, absolute links, and <code>&lt; 32 KB</code> context size.</p>
         </div>
         <div class="card" style="padding:1rem;border-radius:10px">
           <h3 style="font-size:1rem">Entity &amp; API Schemas <span class="num">(15 pts)</span></h3>
-          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Parses JSON-LD <code>Organization</code> / <code>SoftwareApplication</code> graphs, OpenGraph summaries, and machine-readable <code>/sitemap.xml</code> or <code>/openapi.json</code> specs (<code>AR-17..20</code>).</p>
+          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Parses JSON-LD <code>Organization</code> / <code>SoftwareApplication</code> graphs, OpenGraph summaries, and machine-readable <code>/sitemap.xml</code> or <code>/openapi.json</code> specs.</p>
         </div>
         <div class="card" style="padding:1rem;border-radius:10px">
           <h3 style="font-size:1rem">MCP Tool Readiness <span class="num">(20 pts)</span></h3>
-          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Audits <code>/.well-known/mcp.json</code> JSON validity, <code>streamable-http</code> transport URLs, cross-origin CORS headers, tool schemas, and auth contacts (<code>AR-21..25</code>).</p>
+          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Audits <code>/.well-known/mcp.json</code> JSON validity, <code>streamable-http</code> transport URLs, cross-origin CORS headers, tool schemas, and auth contacts.</p>
         </div>
       </div>
     </section>
@@ -797,7 +795,7 @@ export function renderHomePage(opts: {
       <div class="score-hero" style="margin-bottom:1rem">
         <div>
           <h2 id="bench-heading" style="margin-bottom:.2rem">Live B2B Agent-Readiness Benchmark</h2>
-          <p style="margin:0;color:var(--ink-2);font-size:.93rem">Authentic live audits persisted in edge SQLite Durable Objects. Click any domain to view all 25 rule measurements.</p>
+          <p style="margin:0;color:var(--ink-2);font-size:.93rem">Recent live domain audits. Click any domain to view its full 25-check scorecard.</p>
         </div>
         <a class="btn btn-sec" href="/leaderboard">View Full Benchmark ${ICONS.arrowRight}</a>
       </div>
@@ -825,7 +823,7 @@ export function renderHomePage(opts: {
       <div class="score-hero">
         <div style="max-width:66ch">
           <h2 id="pro-cta-heading">Deploy continuous llms.txt &amp; Streamable HTTP MCP hosting with AgentReady Pro ($99/mo)</h2>
-          <p style="margin:0;color:var(--ink-2)">Free domains include instant 25-rule scorecards, README SVG badges, and up to 3 monthly AI compiler dry-runs. Upgrade to AgentReady Pro ($99/mo) with an <code>AGRD</code> license key for 500 monthly recompiles, 2M Workers AI tokens, production hosted <code>POST /mcp/:domain</code> bridges, and drift monitoring.</p>
+          <p style="margin:0;color:var(--ink-2)">Free domains include instant 25-rule scorecards, README SVG badges, and up to 3 monthly AI compiler dry-runs. Upgrade to AgentReady Pro ($99/mo) with an <code>AGRD</code> license key for 500 monthly updates, weekly regression alerts, production hosted <code>POST /mcp/:domain</code> bridges, and drift monitoring.</p>
         </div>
         <div class="pro-actions" style="margin-top:0">
           <div class="upgrade-choice"><a class="btn btn-sec" href="${escapeHtml(opts.polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="home_card">Activate AgentReady Pro — $99/mo ${ICONS.arrowRight}</a>${feedback}</div>
@@ -892,7 +890,7 @@ export function renderHomePage(opts: {
             });
             if (bun) {
               html += '<div class="diff-banner num" style="margin-top:1rem">';
-              html += '<div><strong>Self-Verified Remediation Diff:</strong> Before <strong>' + bun.beforeScore + '/100 (' + esc(bun.beforeGrade) + ')</strong> &rarr; After <strong>' + bun.afterScore + '/100 (' + esc(bun.afterGrade) + ')</strong> (+' + bun.scoreDelta + ' pts verified across all 25 deterministic rules)</div>';
+              html += '<div><strong>Self-Verified Remediation Diff:</strong> Before <strong>' + bun.beforeScore + '/100 (' + esc(bun.beforeGrade) + ')</strong> &rarr; After <strong>' + bun.afterScore + '/100 (' + esc(bun.afterGrade) + ')</strong> (+' + bun.scoreDelta + ' pts verified across all 25 checks)</div>';
               html += '<a class="btn btn-ink" href="' + scorecardUrl + '">Open Full Scorecard &amp; Artifacts</a>';
               html += '</div>';
               html += '<div style="margin-top:1rem"><h3 style="font-size:1rem">Compiled /llms.txt (25/25 verified)</h3><pre id="wb-llms">' + esc(bun.llmsTxt) + '</pre></div>';
@@ -948,9 +946,9 @@ export function renderHomePage(opts: {
   `;
 
   return renderLayout({
-    title: diagnostic ? diagnostic.title + " | AgentReady" : "AgentReady — 25-Rule Agent-Readiness Verifier, llms.txt Compiler & Hosted MCP Bridge",
+    title: diagnostic ? diagnostic.title + " | AgentReady" : "AgentReady — Check If AI Search & Agents Can Read Your Site",
     description: diagnostic?.description ??
-      "Audit any B2B domain across 25 deterministic AI crawler, SSR, llms.txt, JSON-LD, and MCP rules, and compile a self-verified llms.txt + hosted Streamable HTTP MCP server.",
+      "Audit any B2B domain across 25 automated AI crawler, SSR, llms.txt, JSON-LD, and MCP rules, and compile a self-verified llms.txt + hosted Streamable HTTP MCP server.",
     canonicalUrl: opts.appOrigin + (diagnostic?.path ?? "/"),
     currentPath: diagnostic?.path ?? "/",
     polarCheckoutUrl: opts.polarCheckoutUrl,
@@ -1050,7 +1048,7 @@ export function renderAuditScorecardPage(opts: {
       <div class="score-hero">
         <div>
           <h1 style="font-size:clamp(1.55rem,2.8vw,2.15rem);margin-bottom:.35rem">Agent-Readiness Scorecard: <span class="mono">${escapeHtml(report.domain)}</span></h1>
-          <p style="margin:0;color:var(--ink-2)">Verified against 25 deterministic rules at <span class="num">${escapeHtml(report.auditedAt)}</span> &middot; Target origin <a href="${escapeHtml(report.originUrl)}" rel="noopener">${escapeHtml(report.originUrl)}</a></p>
+          <p style="margin:0;color:var(--ink-2)">Verified against 25 automated rules at <span class="num">${escapeHtml(report.auditedAt)}</span> &middot; Target origin <a href="${escapeHtml(report.originUrl)}" rel="noopener">${escapeHtml(report.originUrl)}</a></p>
           <div style="margin-top:.75rem">
             <img src="/badge/${escapeHtml(report.domain)}.svg" alt="Agent Readiness badge for ${escapeHtml(report.domain)}" height="20">
           </div>
@@ -1084,14 +1082,14 @@ export function renderAuditScorecardPage(opts: {
     <section class="card" aria-labelledby="rules-table-heading">
       <div class="score-hero" style="margin-bottom:.85rem">
         <div>
-          <h2 id="rules-table-heading" style="margin-bottom:.2rem">Full 25-Rule Deterministic Audit Breakdown</h2>
+          <h2 id="rules-table-heading" style="margin-bottom:.2rem">Full 25-Rule automated Audit Breakdown</h2>
           <p style="margin:0;color:var(--ink-2);font-size:.92rem">Every rule reports measured HTTP evidence and concrete engineering remediation instructions.</p>
         </div>
         <button type="button" id="reaudit-btn" class="btn btn-sec">${ICONS.search}<span>Re-run Live Fetch</span></button>
       </div>
       <div tabindex="0" role="region" aria-labelledby="rules-caption" class="table-wrapper">
         <table>
-          <caption id="rules-caption">25 deterministic Agent-Readiness rules evaluated on ${escapeHtml(report.domain)}</caption>
+          <caption id="rules-caption">25 automated Agent-Readiness rules evaluated on ${escapeHtml(report.domain)}</caption>
           <thead>
             <tr>
               <th scope="col">ID</th>
