@@ -329,6 +329,42 @@ describe("2. 25-Rule Deterministic Agent-Readiness Verifier (AR-01..AR-25)", () 
     expect(report.grade).toBe("A");
   });
 
+  it("recognizes standalone server cards behind redirects and attributes evidence to the card", async () => {
+    const path = "/.well-known/mcp/server-card.json";
+    const fetcher = buildMockFetcher({
+      "/.well-known/mcp.json": { body: '{"name":"NotFoundError","error":"Not found","tools":[]}', contentType: "application/json" },
+      [path]: { status: 302, location: "/card.json" },
+      "/card.json": {
+        contentType: "Application/JSON", cors: "*",
+        body: JSON.stringify({
+          serverInfo: { name: "Acme" },
+          transport: { type: "streamable-http", endpoint: "https://acmecloud.io/mcp" },
+          tools: [{ name: "lookup", description: "Look up a document" }],
+        }),
+      },
+    });
+    const result = await auditDomain("acmecloud.io", { fetcher });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.report.fetchSummary[path].status).toBe(200);
+    for (const rule of result.report.rules.slice(20, 24)) {
+      expect(rule.status).toBe("pass");
+      if (rule.id !== "AR-22") expect(rule.evidence).toContain(path);
+    }
+  });
+
+  it("blocks server card redirects to metadata and rejects generic JSON errors", async () => {
+    const fetcher = buildMockFetcher({
+      "/.well-known/mcp.json": { body: '{"error":"Not found"}', contentType: "application/json" },
+      "/.well-known/mcp/server-card.json": { status: 302, location: "http://169.254.169.254/latest/meta-data/" },
+    });
+    const result = await auditDomain("acmecloud.io", { fetcher });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.report.rules[20].status).toBe("fail");
+    expect(result.report.fetchSummary["/.well-known/mcp/server-card.json"].error).toMatch(/blocked/i);
+  });
+
   it("rejects HTML SPA soft-404 fallbacks on /llms.txt and /.well-known/mcp.json with 0 points", async () => {
     const spaFallbackHtml = "<!doctype html><html><head><title>404 Page</title></head><body><div id='app'></div></body></html>";
     const mockFetch = buildMockFetcher({

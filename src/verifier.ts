@@ -18,6 +18,7 @@ export const AUDIT_PATHS = [
   "/sitemap.xml",
   "/llms.txt",
   "/.well-known/mcp.json",
+  "/.well-known/mcp/server-card.json",
   "/openapi.json",
 ] as const;
 
@@ -976,6 +977,24 @@ export function extractDomainSignals(
   };
 }
 
+function parseDiscovery(resource?: FetchedResource): Record<string, unknown> | null {
+  if (!resource?.ok || resource.truncated || isHtmlPayload(resource.body, resource.contentType)) return null;
+  try {
+    const doc = JSON.parse(resource.body);
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null;
+    // Generic JSON error pages can also return HTTP 200.
+    if (doc.error || doc.ok === false || doc.success === false) return null;
+    const hasIdentityOrEndpoint = [
+      doc.serverInfo?.name, doc.mcpEndpoint, doc.endpoint, doc.server?.url, doc.transport?.endpoint,
+    ].some(value => typeof value === "string" && value.trim());
+    const hasCollections = [doc.tools, doc.remotes, doc.endpoints].some(Array.isArray);
+    if (!hasIdentityOrEndpoint && !hasCollections && !(doc.url && doc.transport)) return null;
+    return doc;
+  } catch {
+    return null;
+  }
+}
+
 export function evaluateDomainResources(
   domain: string,
   originUrl: string,
@@ -987,7 +1006,13 @@ export function evaluateDomainResources(
   const robotsRes = resources["/robots.txt"];
   const sitemapRes = resources["/sitemap.xml"];
   const llmsRes = resources["/llms.txt"];
-  const mcpRes = resources["/.well-known/mcp.json"];
+  const manifest = resources["/.well-known/mcp.json"];
+  const card = resources["/.well-known/mcp/server-card.json"];
+  const parsedManifest = parseDiscovery(manifest);
+  const parsedCard = parsedManifest ? null : parseDiscovery(card);
+  const parsedMcp = parsedManifest ?? parsedCard;
+  const mcpRes = parsedCard ? card : manifest;
+  const discoveryPath = parsedCard ? "/.well-known/mcp/server-card.json" : "/.well-known/mcp.json";
   const openApiRes = resources["/openapi.json"];
 
   const signals = extractDomainSignals(domain, originUrl, resources);
@@ -1897,50 +1922,38 @@ export function evaluateDomainResources(
   // =========================================================================
   // PILLAR 5: MCP & Agent Tool Readiness (20 pts, AR-21..25)
   // =========================================================================
-  let parsedMcp: Record<string, unknown> | null = null;
-  if (mcpRes && mcpRes.ok && mcpRes.byteLength > 2 && !isHtmlPayload(mcpRes.body, mcpRes.contentType)) {
-    try {
-      const candidate = JSON.parse(mcpRes.body);
-      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
-        parsedMcp = candidate as Record<string, unknown>;
-      }
-    } catch {
-      parsedMcp = null;
-    }
-  }
-
-  // AR-21 (4 pts): /.well-known/mcp.json reachable & valid JSON
+  // AR-21 (4 pts): prefer the manifest, then a standalone MCP server card.
   if (parsedMcp && mcpRes) {
     const isJsonMime = mcpRes.contentType.includes("json") || mcpRes.contentType === "";
     rules.push({
       id: "AR-21",
       pillar: "mcp",
-      title: "/.well-known/mcp.json Discovery Manifest Reachable",
+      title: `${discoveryPath} Discovery Manifest Reachable`,
       status: isJsonMime ? "pass" : "warn",
       pointsEarned: isJsonMime ? 4 : 3,
       maxPoints: 4,
-      evidence: `GET /.well-known/mcp.json returned HTTP 200 valid JSON (${mcpRes.byteLength} bytes, ${mcpRes.contentType || "application/json"}).`,
+      evidence: `GET ${discoveryPath} returned HTTP 200 valid JSON (${mcpRes.byteLength} bytes, ${mcpRes.contentType || "application/json"}).`,
       fix: isJsonMime
         ? "No change required; MCP discovery manifest is valid JSON."
-        : "Serve /.well-known/mcp.json with `Content-Type: application/json; charset=utf-8`.",
+        : `Serve ${discoveryPath} with \`Content-Type: application/json; charset=utf-8\`.`,
     });
   } else {
-    const whyMcp = mcpRes
+    const describeFailure = (mcpRes?: FetchedResource) => mcpRes
       ? mcpRes.ok && isHtmlPayload(mcpRes.body, mcpRes.contentType)
         ? "returned HTML SPA fallback instead of JSON"
         : mcpRes.ok
-          ? "returned malformed JSON"
+          ? "did not return usable MCP JSON"
           : mcpRes.error || `returned HTTP ${mcpRes.status}`
       : "was not fetched";
     rules.push({
       id: "AR-21",
       pillar: "mcp",
-      title: "/.well-known/mcp.json Discovery Manifest Reachable",
+      title: `${discoveryPath} Discovery Manifest Reachable`,
       status: "fail",
       pointsEarned: 0,
       maxPoints: 4,
-      evidence: `GET /.well-known/mcp.json ${whyMcp}.`,
-      fix: "Publish /.well-known/mcp.json declaring your Streamable HTTP MCP server endpoint and tools.",
+      evidence: `GET ${discoveryPath} ${describeFailure(manifest)}. GET /.well-known/mcp/server-card.json ${describeFailure(card)}.`,
+      fix: `Publish ${discoveryPath} declaring your Streamable HTTP MCP server endpoint and tools.`,
     });
   }
 
@@ -1965,7 +1978,9 @@ export function evaluateDomainResources(
       ? parsedMcp.server
       : null) as Record<string, unknown> | null;
 
+    const transport = parsedMcp.transport as Record<string, unknown> | undefined;
     const candidateUrl =
+      (typeof transport?.endpoint === "string" && transport.endpoint) ||
       (typeof parsedMcp.url === "string" && parsedMcp.url) ||
       (typeof parsedMcp.endpoint === "string" && parsedMcp.endpoint) ||
       (typeof parsedMcp.mcpEndpoint === "string" && parsedMcp.mcpEndpoint) ||
@@ -1998,7 +2013,7 @@ export function evaluateDomainResources(
       pointsEarned: 2,
       maxPoints: 4,
       evidence: `Partial MCP transport metadata (transport="${mcpTransport || "unspecified"}", url="${mcpEndpointUrl || "missing"}").`,
-      fix: "Specify `\"type\": \"streamable-http\"` and an explicit HTTPS `\"url\"` inside /.well-known/mcp.json `remotes`.",
+      fix: `Specify \`"type": "streamable-http"\` and an explicit HTTPS \`"url"\` inside ${discoveryPath} \`remotes\`.`,
     });
   } else {
     rules.push({
@@ -2008,8 +2023,8 @@ export function evaluateDomainResources(
       status: "fail",
       pointsEarned: 0,
       maxPoints: 4,
-      evidence: "No Streamable HTTP MCP endpoint declared in /.well-known/mcp.json.",
-      fix: "Deploy a Streamable HTTP MCP bridge and reference its HTTPS URL with `type: \"streamable-http\"` in /.well-known/mcp.json.",
+      evidence: `No Streamable HTTP MCP endpoint declared in ${discoveryPath}.`,
+      fix: `Deploy a Streamable HTTP MCP bridge and reference its HTTPS URL with \`type: "streamable-http"\` in ${discoveryPath}.`,
     });
   }
 
@@ -2026,7 +2041,7 @@ export function evaluateDomainResources(
       status: "pass",
       pointsEarned: 4,
       maxPoints: 4,
-      evidence: `/.well-known/mcp.json exposes Access-Control-Allow-Origin: ${mcpRes.corsOrigin}.`,
+      evidence: `${discoveryPath} exposes Access-Control-Allow-Origin: ${mcpRes.corsOrigin}.`,
       fix: "No change required; browser-based and sandboxed MCP clients can fetch discovery metadata cross-origin.",
     });
   } else if (secondaryHasCors) {
@@ -2038,8 +2053,8 @@ export function evaluateDomainResources(
       status: "warn",
       pointsEarned: 2,
       maxPoints: 4,
-      evidence: `CORS header (${corsVal}) found on /llms.txt or /openapi.json, while /.well-known/mcp.json is missing CORS.`,
-      fix: "Return `Access-Control-Allow-Origin: *` on /.well-known/mcp.json and your Streamable HTTP /mcp endpoint.",
+      evidence: `CORS header (${corsVal}) found on /llms.txt or /openapi.json, while ${discoveryPath} is missing CORS.`,
+      fix: `Return \`Access-Control-Allow-Origin: *\` on ${discoveryPath} and your Streamable HTTP /mcp endpoint.`,
     });
   } else {
     rules.push({
@@ -2050,7 +2065,7 @@ export function evaluateDomainResources(
       pointsEarned: 0,
       maxPoints: 4,
       evidence: "No Access-Control-Allow-Origin header found on valid MCP, OpenAPI, or llms.txt discovery endpoints.",
-      fix: "Add `Access-Control-Allow-Origin: *` and `Access-Control-Allow-Methods: GET, POST, OPTIONS` on /.well-known/mcp.json and /mcp.",
+      fix: `Add \`Access-Control-Allow-Origin: *\` and \`Access-Control-Allow-Methods: GET, POST, OPTIONS\` on ${discoveryPath} and /mcp.`,
     });
   }
 
@@ -2076,7 +2091,7 @@ export function evaluateDomainResources(
   if (describedMcpTools >= 1 || describedOaOps >= 1) {
     const detail =
       describedMcpTools >= 1
-        ? `${describedMcpTools} described MCP tool(s) in /.well-known/mcp.json`
+        ? `${describedMcpTools} described MCP tool(s) in ${discoveryPath}`
         : `${describedOaOps} described OpenAPI operation(s) in /openapi.json`;
     rules.push({
       id: "AR-24",
@@ -2108,7 +2123,7 @@ export function evaluateDomainResources(
       pointsEarned: 0,
       maxPoints: 4,
       evidence: "No MCP tool catalog or OpenAPI operation descriptions discovered.",
-      fix: "Expose described tools (e.g. `search_domain_knowledge`, `get_domain_overview`) in /.well-known/mcp.json and POST /mcp.",
+      fix: `Expose described tools (e.g. \`search_domain_knowledge\`, \`get_domain_overview\`) in ${discoveryPath} and POST /mcp.`,
     });
   }
 
@@ -2158,8 +2173,8 @@ export function evaluateDomainResources(
       status: "warn",
       pointsEarned: 2,
       maxPoints: 4,
-      evidence: `HTML contact link detected (${signals.supportContact}), missing structured contact/authentication object in /.well-known/mcp.json.`,
-      fix: "Add `contact` and `authentication` fields inside /.well-known/mcp.json for automated client onboarding.",
+      evidence: `HTML contact link detected (${signals.supportContact}), missing structured contact/authentication object in ${discoveryPath}.`,
+      fix: `Add \`contact\` and \`authentication\` fields inside ${discoveryPath} for automated client onboarding.`,
     });
   } else {
     rules.push({
@@ -2170,7 +2185,7 @@ export function evaluateDomainResources(
       pointsEarned: 0,
       maxPoints: 4,
       evidence: "No support contact or authentication metadata found in MCP manifest, OpenAPI, or root HTML.",
-      fix: "Declare `contact: { url, email }` and `authentication: { type }` in /.well-known/mcp.json.",
+      fix: `Declare \`contact: { url, email }\` and \`authentication: { type }\` in ${discoveryPath}.`,
     });
   }
 
