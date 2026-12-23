@@ -1,3 +1,4 @@
+import { unzipSync, strFromU8 } from "fflate";
 import {
   createExecutionContext,
   runDurableObjectAlarm,
@@ -17,6 +18,7 @@ import {
   auditDomain,
   evaluateDomainResources,
   extractDomainInput,
+  extractDomainSignals,
   fetchResourceSafe,
   isPrivateOrReservedIpv4,
   normalizeAndValidateDomain,
@@ -299,6 +301,18 @@ describe("1. SSRF Protection & Domain Normalization", () => {
 });
 
 describe("2. 25-Rule Deterministic Agent-Readiness Verifier (AR-01..AR-25)", () => {
+  it.each([
+    ["github.com", "https://github.com/security/advanced-security/code-security", null],
+    ["example.com", "mailto:support@example.com", "support@example.com"],
+    ["example.com", "https://support.example.com", "https://support.example.com/"],
+    ["example.com", "/contact", "https://example.com/contact"],
+    ["example.com", "/.well-known/security.txt", "https://example.com/.well-known/security.txt"],
+  ])("checks contact endpoints on %s at %s", (domain, href, expected) => {
+    const resources: ResourceMap = { "/": { path: "/", url: "https://" + domain, status: 200,
+      contentType: "text/html", corsOrigin: null, byteLength: 100, truncated: false, durationMs: 1, ok: true, body: `<a href="${href}">Learn more</a>` } };
+    expect(extractDomainSignals(domain, "https://" + domain, resources).supportContact).toBe(expected);
+  });
+
   it("scores AgentReady's own self-served routes at 100/100 (Grade A) across all 25 rules", async () => {
     const resources: ResourceMap = {};
     for (const path of AUDIT_PATHS) {
@@ -1413,6 +1427,73 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     }), { polarSecret: secret });
   }
 
+  async function checkout(tier: "fix-pack" | "agency") {
+    const request = new Request(env.APP_ORIGIN + "/checkout/" + tier);
+    const unavailable = await invokeWorker(request);
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.headers.has("Location")).toBe(false);
+    const response = await handleWorkerRequest(request, {
+      ...env, POLAR_FIXPACK_19_CHECKOUT_URL: "https://buy.polar.sh/pack",
+      POLAR_AGENCY_29_CHECKOUT_URL: "https://buy.polar.sh/monitor",
+    }, createExecutionContext());
+    expect(response.status).toBe(307);
+    const location = new URL(response.headers.get("Location")!);
+    expect(location.pathname).toBe(tier === "agency" ? "/monitor" : "/pack");
+    const reference_id = location.searchParams.get("reference_id");
+    expect(reference_id).toMatch(/^[a-f0-9]{64}$/);
+    const cookie = response.headers.get("Set-Cookie")!.split(";")[0];
+    return { reference_id: reference_id!, cookie };
+  }
+
+  it("binds a paid ZIP to one domain, isolates Pro and honors scoped refunds", async () => {
+    const { reference_id, cookie } = await checkout("fix-pack");
+    const download = (domain: string) => invokeWorker(new Request(env.APP_ORIGIN + "/api/v1/compile", {
+      method: "POST", body: new URLSearchParams({ format: "zip", domain }),
+      headers: { cookie, origin: env.APP_ORIGIN },
+    }), {externalFetcher: buildMockFetcher({})});
+    const data = { id: "ord_pack", product_id: "product_pack", license_key: "AGRD-PACK", metadata: {reference_id, workspace_id: "ws"} };
+    await deliver("order.paid", {...data, product: {id: "product_agency"}});
+    expect((await download("packed.io")).status).toBe(403);
+    await deliver("order.paid", data, "2026-01-02");
+    const billing = env.AGENT_DO.getByName("__billing__");
+    expect(await billing.verifyLicenseKey(data.license_key)).toMatchObject({data: {valid: false}});
+    const response = await download("packed.io");
+    expect(response.headers.get("Content-Type")).toBe("application/zip");
+    const files = unzipSync(new Uint8Array(await response.arrayBuffer()));
+    expect(strFromU8(files["llms.txt"])).toContain("packed.io");
+    expect(strFromU8(files["robots.txt"])).toContain("GPTBot");
+    expect(strFromU8(files["json-ld.patch.html"])).toContain("https://packed.io/");
+    expect(JSON.parse(strFromU8(files[".well-known/mcp/server-card.json"])).remotes[0].url).toBe(env.APP_ORIGIN + "/mcp/packed.io");
+    expect((await download("second.io")).status).toBe(403);
+    await deliver("order.refunded", {...data, product_id: product}, "2026-01-03");
+    expect((await download("packed.io")).status).toBe(200);
+    await deliver("refund.created", {order_id: data.id, status: "succeeded"}, "2026-01-04");
+    expect((await download("packed.io")).status).toBe(403);
+  });
+
+  it("caps Agency at 25, runs the scheduled check and stops on revocation", async () => {
+    const { reference_id, cookie } = await checkout("agency");
+    const data = { id: "sub_monitor", product_id: "product_agency", metadata: {reference_id} };
+    await deliver("subscription.active", data, "2026-01-01");
+    const monitor = env.AGENT_DO.getByName("monitor:" + reference_id);
+    const add = () => invokeWorker(new Request(env.APP_ORIGIN + "/purchases", {
+      method: "POST", headers: { cookie, origin: env.APP_ORIGIN }, body: new URLSearchParams({domain:"client.io"}),
+    }));
+    expect((await add()).status).toBe(303);
+    for (let n = 0; n < 25; n++) await monitor.monitor(reference_id, "site" + n + ".io");
+    expect(await monitor.monitor(reference_id)).toHaveLength(25);
+    await runDurableObjectAlarm(monitor);
+    expect((await monitor.monitor(reference_id)).filter(row => row.checked)).toHaveLength(1);
+    await deliver("subscription.revoked", data, "2026-01-03");
+    await deliver("subscription.resumed", data, "2026-01-02");
+    expect((await add()).status).not.toBe(303);
+    await runDurableObjectAlarm(monitor);
+    expect((await monitor.monitor(reference_id)).filter(row => row.checked)).toHaveLength(1);
+    await deliver("subscription.resumed", data, "2026-01-04");
+    expect(await runDurableObjectAlarm(monitor)).toBe(true);
+    expect((await monitor.monitor(reference_id)).filter(row => row.checked)).toHaveLength(2);
+  });
+
   it("acknowledges nested product orders without billing_reason and retries Ops independently", async () => {
     const billing = env.AGENT_DO.getByName("__billing__");
     await runDurableObjectAlarm(billing);
@@ -2130,7 +2211,7 @@ describe("ops ingest payloads", () => {
         jsonrpc: "2.0", id: 27, method: "tools/call", params: { name, arguments: { domain } },
       });
       expect(await response.json()).toMatchObject({ error: { code: -32602, data: {
-        repairHint: expect.any(String), _meta: { upgrade: { checkoutUrl: "https://agentready.pistacks.com/checkout/pro" } },
+        repairHint: expect.any(String), _meta: { upgrade: { checkoutUrl: env.APP_ORIGIN + (name === "audit_domain_agent_readiness" ? "/checkout/fix-pack" : "/checkout/pro") } },
       } } });
       expect(events).toEqual([]);
     }
@@ -2164,7 +2245,10 @@ describe("ops ingest payloads", () => {
     ]);
     const results = await response.json<unknown[]>();
     expect(results).toHaveLength(4);
-    for (const result of results) expect(result).toMatchObject({ result: { _meta: { upgrade: {
+    for (const result of results.slice(2)) expect(result).toMatchObject({ result: { _meta: { upgrade: {
+      oneTimeUsd: 19, checkoutUrl: env.APP_ORIGIN + "/checkout/fix-pack", projectedScoreLift: expect.stringContaining("→"),
+    } } } });
+    for (const result of results.slice(0, 2)) expect(result).toMatchObject({ result: { _meta: { upgrade: {
       monthlyUsd: 99, freeMonthlyCompiles: 3, polarCheckoutUrl: "https://agentready.pistacks.com/checkout/pro",
       wiseB2bInvoiceUrl: env.APP_ORIGIN + "/api/v1/lead",
     } } } });

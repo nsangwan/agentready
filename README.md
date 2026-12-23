@@ -26,3 +26,21 @@ npm run types
 npm run typecheck
 npm test
 ```
+
+## Polar offers
+
+Configure separate single-product [Polar Checkout Links](https://polar.sh/docs/features/checkout/links). Set the following Worker secrets in pairs. Missing or ambiguous configuration disables checkout for that tier.
+
+| Offer | Checkout link | Product ID |
+| --- | --- | --- |
+| $19 one-time, one domain | `POLAR_FIXPACK_19_CHECKOUT_URL` | `POLAR_FIXPACK_19_PRODUCT_ID` |
+| $29 monthly, 25 domains | `POLAR_AGENCY_29_CHECKOUT_URL` | `POLAR_AGENCY_29_PRODUCT_ID` |
+
+Set the following values on the links themselves. Polar stores these settings separately from the per-visit query parameters.
+
+- Use `https://agentready.pistacks.com/purchases` as the success URL for Fix-Pack and Agency. Keep Pro on `https://agentready.pistacks.com/?checkout=success`.
+- Set the return URL for all three links to `https://agentready.pistacks.com/pricing?checkout=canceled`.
+- Use `https://agentready.pistacks.com` for origin metadata. Leave `reference_id` available for the Worker.
+- Deliver signed order, subscription and refund events to `https://agentready.pistacks.com/api/webhooks/polar` using the existing `POLAR_WEBHOOK_SECRET`.
+
+The Worker passes a hash of the browser's HTTP-only purchase cookie through Polar's `reference_id`. The signed webhook grants access. Returning to the success page alone grants nothing. Use the same browser for downloads and monitoring. Clearing the cookie or using another browser requires support for recovery. The first ZIP download binds one purchase to one normalized public domain. Agency checks run through Durable Object alarms and display the latest two scores on the purchases page.

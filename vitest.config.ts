@@ -8,6 +8,10 @@ export default defineConfig({
       remoteBindings: false,
       // Cover SELF.fetch and default fetchers, including background waitUntil tasks.
       miniflare: {
+        bindings: {
+          POLAR_FIXPACK_19_PRODUCT_ID: "product_pack",
+          POLAR_AGENCY_29_PRODUCT_ID: "product_agency",
+        },
         outboundService(request) {
           const ops = new URL(request.url).hostname === "ops.pistacks.com";
           return new Response(null, {

@@ -118,10 +118,13 @@ describe("Conversion API: validatePolarCheckoutUrl & /api/v1/config", () => {
     expect(body).toEqual({
       ok: true,
       checkout: {
+        fixPack: "https://agentready.pistacks.com/checkout/fix-pack",
+        agency: "https://agentready.pistacks.com/checkout/agency",
         pro: "https://agentready.pistacks.com/checkout/pro",
       },
       currencies: [...BILLING_CURRENCIES],
       billing: {
+        fixPackOneTimeUsd: 19, agencyMonthlyUsd: 29,
         monthlyUsd: 99,
         currencies: [...BILLING_CURRENCIES],
         wiseInvoiceAvailable: true,

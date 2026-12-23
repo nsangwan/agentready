@@ -63,10 +63,13 @@ export function getPublicConfig(env: ConversionEnv) {
   return {
     ok: true as const,
     checkout: {
+      fixPack: "https://agentready.pistacks.com/checkout/fix-pack",
+      agency: "https://agentready.pistacks.com/checkout/agency",
       pro: proCheckoutUrl,
     },
     currencies: [...BILLING_CURRENCIES],
     billing: {
+      fixPackOneTimeUsd: 19, agencyMonthlyUsd: 29,
       monthlyUsd: 99,
       currencies: [...BILLING_CURRENCIES],
       wiseInvoiceAvailable: true,

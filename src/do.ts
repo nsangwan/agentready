@@ -1,3 +1,5 @@
+import { productTier, type Offers } from "./offers";
+import { auditDomain } from "./verifier";
 import { DurableObject } from "cloudflare:workers";
 import type {
   AuditReport,
@@ -60,13 +62,13 @@ type LeaderboardRow = {
   audited_at: string;
 };
 
-async function sha256Hex(value: string): Promise<string> {
+export async function sha256Hex(value: string): Promise<string> {
   const bytes = new TextEncoder().encode(value.trim());
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export class AgentReadyDO extends DurableObject<Env> {
+export class AgentReadyDO extends DurableObject<Env & Offers> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
@@ -101,6 +103,13 @@ export class AgentReadyDO extends DurableObject<Env> {
         );
         CREATE INDEX IF NOT EXISTS grant_key ON polar_grants(key_hash);
         CREATE INDEX IF NOT EXISTS grant_customer ON polar_grants(customer);
+        CREATE TABLE IF NOT EXISTS purchases (
+          subject TEXT PRIMARY KEY, product TEXT NOT NULL, reference TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS purchase_owner ON purchases(reference);
+        CREATE TABLE IF NOT EXISTS monitored (
+          domain TEXT PRIMARY KEY, previous INTEGER, score INTEGER, checked INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE IF NOT EXISTS paid_orders (order_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS pending_paid (
           order_id TEXT PRIMARY KEY, due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
@@ -236,7 +245,7 @@ export class AgentReadyDO extends DurableObject<Env> {
 
   async saveCompilation(
     bundle: CompiledBundle,
-    periodYm: string,
+    periodYm: string | null,
   ): Promise<DoResult<{ afterScore: number; compiledAt: string }>> {
     const now = new Date().toISOString();
     this.ctx.storage.sql.exec(
@@ -252,7 +261,7 @@ export class AgentReadyDO extends DurableObject<Env> {
       bundle.compiledAt,
     );
 
-    this.ctx.storage.sql.exec(
+    if (periodYm) this.ctx.storage.sql.exec(
       `INSERT INTO token_ledger (period_ym, compile_count, tokens_used, updated_at)
        VALUES (?, 1, ?, ?)
        ON CONFLICT(period_ym) DO UPDATE SET
@@ -274,31 +283,52 @@ export class AgentReadyDO extends DurableObject<Env> {
   }
 
   async recordBillingEntitlement(p: {
-    eventId: string; eventType: string; productId: string; key: string; customer: string;
+    reference?: string; eventId: string; eventType: string; productId: string; key: string; customer: string;
     subscription: string; order: string; domain: string; active: boolean; expires: number; changed: number;
-  }): Promise<{ recorded: boolean; paid: boolean }> {
+  }): Promise<{ recorded: boolean; paid: boolean; resumeMonitor?: string }> {
     const ignored = { recorded: false, paid: false };
     // Polar refund objects omit product_id. Only follow an already scoped order.
     const scopedRefund = !p.productId && !p.active && p.eventType.startsWith("refund.") && p.order;
-    if (!scopedRefund && (!p.productId || p.productId !== this.env.POLAR_PRODUCT_ID)) return ignored;
+    const tier = productTier(this.env, p.productId);
+    if (!scopedRefund && !tier) return ignored;
+    if (tier === "fix-pack" && (p.subscription || !p.order || (p.active && p.eventType !== "order.paid"))) return ignored;
+    if (tier === "agency" && p.active && !p.subscription) return ignored;
     const hash = p.key ? await sha256Hex(p.key) : "";
     const sql = this.ctx.storage.sql;
     const result = this.ctx.storage.transactionSync(() => {
       const linked = p.order && sql.exec<{subject: string}>(
         "SELECT subject FROM polar_orders WHERE order_id = ?", p.order).toArray()[0]?.subject;
       if (scopedRefund && !linked) return ignored;
+      if (linked && p.subscription && linked !== "sub:" + p.subscription) return ignored;
+      const subject = linked || (p.subscription ? "sub:" + p.subscription : p.order ? "order:" + p.order : hash && "key:" + hash);
+      const old = sql.exec<Grant>("SELECT * FROM polar_grants WHERE subject = ?", subject).toArray()[0];
+      const purchase = sql.exec<{product: string; reference: string}>(
+        "SELECT product, reference FROM purchases WHERE subject = ?", subject).toArray()[0];
+      // Subjects predating purchases are Pro. Never transfer a subject between products.
+      if (old && !scopedRefund && (purchase?.product ?? this.env.POLAR_PRODUCT_ID) !== p.productId) return ignored;
+      const separate = !!purchase || (!!tier && tier !== "pro");
       if (!sql.exec("INSERT OR IGNORE INTO webhook_events VALUES (?, ?, ?)",
         p.eventId, p.eventType, new Date().toISOString()).rowsWritten) return ignored;
-      const subject = linked || (p.subscription ? "sub:" + p.subscription : p.order ? "order:" + p.order : hash && "key:" + hash);
       if (!subject) return { recorded: true, paid: false };
       if (p.order) sql.exec("INSERT OR IGNORE INTO polar_orders VALUES (?, ?)", p.order, subject);
       // A later subscription update can arrive first. Count the order without rolling back the grant.
       const paid = p.active && p.eventType === "order.paid" && !!p.order &&
         sql.exec("INSERT OR IGNORE INTO paid_orders VALUES (?) RETURNING order_id", p.order).toArray().length === 1;
       if (paid) sql.exec("INSERT INTO pending_paid (order_id, due) VALUES (?, ?)", p.order, Date.now());
-      const old = sql.exec<Grant>("SELECT * FROM polar_grants WHERE subject = ?", subject).toArray()[0];
+      // A subscription update may have arrived before the original checkout metadata.
+      if (purchase && !purchase.reference && p.active && /^[a-f0-9]{64}$/.test(p.reference ?? "")) {
+        sql.exec("UPDATE purchases SET reference = ? WHERE subject = ?", p.reference!, subject);
+      }
       if (old && (old.changed > p.changed || (!old.active && p.active && old.changed === p.changed))) {
         return { recorded: false, paid };
+      }
+      if (separate) {
+        const reference = purchase?.reference || (p.active && /^[a-f0-9]{64}$/.test(p.reference ?? "") ? p.reference! : "");
+        sql.exec("INSERT OR REPLACE INTO purchases VALUES (?, ?, ?)", subject, purchase?.product || p.productId, reference);
+        // Keep new grants invisible to Pro license and customer lookups.
+        sql.exec("INSERT OR REPLACE INTO polar_grants VALUES (?, '', '', ?, ?, ?, ?)",
+          subject, old?.domain || p.domain, Number(p.active), p.expires || old?.expires || 0, p.changed);
+        return { recorded: true, paid, resumeMonitor: p.active && tier === "agency" ? reference : undefined };
       }
       // An unassigned renewal must never promote a key supplied only on a revocation.
       const key = hash || (old?.active || !p.active ? old?.key_hash : "") || "";
@@ -317,6 +347,57 @@ export class AgentReadyDO extends DurableObject<Env> {
     return result;
   }
 
+  purchases(reference: string, claimDomain = "") {
+    const sql = this.ctx.storage.sql;
+    const rows = sql.exec<{subject: string; product: string; domain: string}>(`
+      SELECT subject, product, domain FROM purchases JOIN polar_grants USING(subject)
+      WHERE reference = ? AND reference != '' AND active = 1 AND (expires = 0 OR expires > ?)
+      ORDER BY changed DESC`, reference, Date.now()).toArray();
+    const packs = rows.filter(row => productTier(this.env, row.product) === "fix-pack");
+    if (claimDomain && !packs.some(row => row.domain === claimDomain)) {
+      const available = packs.find(row => !row.domain);
+      if (available) {
+        sql.exec("UPDATE polar_grants SET domain = ? WHERE subject = ?", claimDomain, available.subject);
+        available.domain = claimDomain;
+      }
+    }
+    return { domains: packs.map(row => row.domain), agency: rows.some(row => productTier(this.env, row.product) === "agency") };
+  }
+
+  async resumeMonitor() {
+    if (this.ctx.storage.sql.exec("SELECT 1 FROM monitored LIMIT 1").toArray().length &&
+        await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + 1000);
+  }
+
+  async monitor(reference: string, add = "", remove = "") {
+    const sql = this.ctx.storage.sql;
+    if (remove) sql.exec("DELETE FROM monitored WHERE domain = ?", remove);
+    if (add) {
+      sql.exec("INSERT OR IGNORE INTO monitored(domain) SELECT ? WHERE (SELECT count(*) FROM monitored) < 25", add);
+      await this.ctx.storage.put("monitorOwner", reference);
+      const due = await this.ctx.storage.getAlarm();
+      if (!due || due > Date.now() + 60_000) await this.ctx.storage.setAlarm(Date.now() + 1000);
+    }
+    return sql.exec<{domain: string; previous: number | null; score: number | null; checked: number}>(
+      "SELECT * FROM monitored ORDER BY domain").toArray();
+  }
+
+  private async checkNext(reference: string) {
+    const sql = this.ctx.storage.sql;
+    const next = sql.exec<{domain: string; checked: number}>(
+      "SELECT domain, checked FROM monitored ORDER BY checked LIMIT 1").toArray()[0];
+    if (!next || !(await this.env.AGENT_DO.getByName("__billing__").purchases(reference)).agency) return;
+    const interval = 24 * 3600_000;
+    if (next.checked + interval <= Date.now()) {
+      const result = await auditDomain(next.domain);
+      sql.exec("UPDATE monitored SET previous = score, score = ?, checked = ? WHERE domain = ?",
+        result.ok ? result.report.totalScore : null, Date.now(), next.domain);
+    }
+    // One audit per alarm keeps the probe count bounded.
+    const oldest = sql.exec<{checked: number}>("SELECT checked FROM monitored ORDER BY checked LIMIT 1").toArray()[0];
+    if (oldest) await this.ctx.storage.setAlarm(Math.max(Date.now() + 60_000, oldest.checked + interval));
+  }
+
   private async schedulePaidAlarm() {
     const storage = this.ctx.storage;
     const next = storage.sql.exec<{ due: number }>(
@@ -326,6 +407,8 @@ export class AgentReadyDO extends DurableObject<Env> {
   }
 
   async alarm() {
+    const owner = await this.ctx.storage.get<string>("monitorOwner");
+    if (owner) return this.checkNext(owner);
     const storage = this.ctx.storage;
     const sql = storage.sql;
     const batch = sql.exec<{ order_id: string; attempts: number }>(

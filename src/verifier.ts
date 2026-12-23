@@ -959,7 +959,16 @@ export function extractDomainSignals(
   if (mailtoMatch) {
     supportContact = mailtoMatch[1];
   } else {
-    const contactLink = navLinks.find((l) => /support|contact|help|security|docs/i.test(l.url) || /support|contact|help|docs/i.test(l.label));
+    const contactLink = navLinks.find(({ url, label }) => {
+      const { protocol, hostname, pathname } = new URL(url);
+      if (!/^https?:$/.test(protocol)) return false;
+      if (/^\/(?:security|trust)(?:\/|$)/i.test(pathname)) {
+        return /^\/(?:trust|security(?:\/(?:advisories|trust|disclosure))?)\/?$/i.test(pathname);
+      }
+      return /^(support|help|contact)\./i.test(hostname) ||
+        /^\/(?:\.well-known\/security\.txt|contact(?:-us)?|support|help)\/?$/i.test(pathname) ||
+        /^(?:(?:get|customer|technical|visit)\s+)?(?:contact|support|help)(?:\s+(?:us|center|support|desk))?$/i.test(label.trim());
+    });
     if (contactLink) supportContact = contactLink.url;
   }
 

@@ -1,3 +1,4 @@
+import { fixPack, origin, productTier, type Offers } from "./offers";
 import { priceFeedback, runRecorder, syntheticInput } from "./evals";
 import { readBoundedBody } from "./body";
 import registry from "../server.json";
@@ -8,7 +9,7 @@ import {
   handleLeadRequest,
   livePolarTarget,
 } from "./conversion";
-import { AgentReadyDO, FREE_MONTHLY_COMPILE_CAP } from "./do";
+import { sha256Hex, AgentReadyDO, FREE_MONTHLY_COMPILE_CAP } from "./do";
 import { captureSentryInBackground } from "./sentry";
 import type {
   AuditReport,
@@ -35,7 +36,7 @@ import { auditDomain, extractDomainInput, isEmptyDomainToken, normalizeAndValida
 
 export { AgentReadyDO };
 
-type WorkerEnv = Env & {
+type WorkerEnv = Env & Offers & {
   OPS_EVAL_INGEST_TOKEN?: string;
   POLAR_WEBHOOK_SECRET?: string;
   SENTRY_DSN?: string;
@@ -62,6 +63,16 @@ function proUpgrade(domain: string, appOrigin: string, checkoutLink: string | nu
     ...(checkoutLink
       ? { checkoutUrl: checkoutLink }
       : { pricingUrl: `${appOrigin}/pricing#upgrade-pro` }),
+  };
+}
+
+function packOffer(before?: number, after?: number) {
+  return {
+    plan: "One-Time Domain Fix-Pack ($19)", oneTimeUsd: 19, autoRenew: false,
+    checkoutUrl: origin + "/checkout/fix-pack", pricingUrl: origin + "/pricing",
+    projectedScore: after ?? null,
+    projectedScoreLift: before == null || after == null ? null : before + " → " + after,
+    scoreDelta: before == null || after == null ? null : after - before,
   };
 }
 
@@ -105,7 +116,7 @@ function buildMcpErrorDetails(
     wiseB2bUrl,
     wiseB2bInvoiceUrl,
     upgrade,
-    _meta: { upgrade },
+    _meta: { upgrade: toolName === "audit_domain_agent_readiness" ? packOffer() : upgrade },
   };
 }
 
@@ -327,10 +338,12 @@ function buildOwnLlmsTxt(appOrigin: string, checkoutLink: string | null): string
     `- [Public B2B Agent-Readiness Benchmark](${appOrigin}/leaderboard): Live leaderboard comparing verified scores across SaaS and infrastructure domains.`,
     `- [Bulk audits for agencies and DevRel](${appOrigin}/b2b-agency-api): REST and MCP workflows for 20–200 domains.`,
     ...comparisons.map(({ label, path }) => `- [${label}](${appOrigin}${path}): Compare all 25 readiness rules.`),
+    `- [One-Time Domain Fix-Pack ($19)](${origin}/checkout/fix-pack): PR-ready ZIP for one domain, no renewal.`,
+    `- [Agency Monitor ($29/mo)](${origin}/checkout/agency): Daily scores for up to 25 domains.`,
     `- [AgentReady Pro Pricing](${appOrigin}/pricing): Free unlimited 25-rule domain audits (3 free compilations/month) and $99/mo Pro continuous compilation and hosted MCP tier.`,
     ...(checkoutLink
       ? [
-          `- [Upgrade to AgentReady Pro ($99/mo)](${checkoutLink}): Direct Polar checkout for hosted Streamable HTTP MCP bridges, weekly drift alerts, and unlimited compilations.`,
+          `- [Upgrade to AgentReady Pro ($99/mo)](${checkoutLink}): Direct Polar checkout for hosted Streamable HTTP MCP bridges, weekly drift alerts, and 500 monthly compilations.`,
         ]
       : []),
     "",
@@ -388,6 +401,8 @@ function buildOwnServerCard(
       ? {
           pricing: {
             freeTier: "Unlimited 25-rule domain audits + 3 free compilations/month",
+            fixPack: { oneTimeUsd: 19, checkoutUrl: origin + "/checkout/fix-pack" },
+            agency: { monthlyUsd: 29, domains: 25, checkoutUrl: origin + "/checkout/agency" },
             proPlan: "AgentReady Pro ($99/mo)",
             checkoutUrl: checkoutLink,
           },
@@ -660,7 +675,7 @@ async function executeAndPersistAudit(
   env: WorkerEnv,
   fetcher: typeof fetch = fetch,
 ): Promise<
-  | { ok: true; report: AuditReport }
+  | { ok: true; report: AuditReport; projectedScore: number }
   | { ok: false; status: number; error: string }
 > {
   const result = await auditDomain(rawDomain, { fetcher });
@@ -673,12 +688,15 @@ async function executeAndPersistAudit(
   const lbStub = env.AGENT_DO.getByName("__leaderboard__");
   await lbStub.upsertLeaderboardEntry(reportToLeaderboardEntry(result.report));
 
-  return { ok: true, report: result.report };
+  // Dry run the same deterministic artifacts as the ZIP without consuming AI or quota.
+  const preview = await compileAndVerifyBundle({ report: result.report, resources: result.resources, appOrigin: origin, tier: "free" });
+  return { ok: true, report: result.report, projectedScore: preview.afterScore };
 }
 
 async function executeAndPersistCompile(params: {
   rawDomain: string;
   licenseKey?: string;
+  pack?: boolean;
   billingSession?: string;
   env: WorkerEnv;
   appOrigin: string;
@@ -706,7 +724,7 @@ async function executeAndPersistCompile(params: {
   }
 
   const domainStub = params.env.AGENT_DO.getByName(domain);
-  const quota = await domainStub.checkCompileQuota(domain, periodYm, externalProVerified);
+  const quota = params.pack ? { ok: true as const, data: { tier: "free" as const, remainingCompiles: 0 } } : await domainStub.checkCompileQuota(domain, periodYm, externalProVerified);
   if (!quota.ok) {
     return {
       ok: false,
@@ -734,11 +752,11 @@ async function executeAndPersistCompile(params: {
     report,
     resources,
     appOrigin: params.appOrigin,
-    ai: params.env.AI,
+    ai: params.pack ? undefined : params.env.AI,
     tier: quota.data.tier,
   });
 
-  await domainStub.saveCompilation(bundle, periodYm);
+  await domainStub.saveCompilation(bundle, params.pack ? null : periodYm);
 
   const lbStub = params.env.AGENT_DO.getByName("__leaderboard__");
   await lbStub.upsertLeaderboardEntry(
@@ -949,6 +967,8 @@ async function handleGlobalMcpMessage(
       }
       const summary = {
         domain: res.report.domain,
+        projectedScore: res.projectedScore,
+        fixPack: packOffer(res.report.totalScore, res.projectedScore),
         proUpgrade: proUpgrade(res.report.domain, appOrigin, checkoutLink),
         totalScore: res.report.totalScore,
         grade: res.report.grade,
@@ -1239,6 +1259,8 @@ async function routeRequest(
   const method = request.method.toUpperCase();
   const appOrigin = (env.APP_ORIGIN || `${url.protocol}//${url.host}`).replace(/\/$/, "");
   const target = livePolarTarget(env.POLAR_CHECKOUT_URL);
+  const session = request.headers.get("cookie")?.match(/(?:^|;\s*)__Host-ar-orders=([a-f0-9-]{36})(?:;|$)/)?.[1];
+  const billing = () => env.AGENT_DO.getByName("__billing__");
   const polarCheckoutUrl = appOrigin + "/checkout/pro";
   const checkoutLink = target ? polarCheckoutUrl : null;
   const probeFetcherFor = (rawDom: string) =>
@@ -1250,7 +1272,9 @@ async function routeRequest(
   function finishMcp(msg: JsonRpcRequest, response: Record<string, unknown>, bridge?: string) {
     const result = response.result as Record<string, unknown> | undefined;
     if (!result || msg.method === "ping") return response;
-    result._meta = { upgrade: {
+    const summary = result.structuredContent as {totalScore?: number; projectedScore?: number};
+    result._meta = { upgrade: msg.params?.name === "audit_domain_agent_readiness"
+      ? packOffer(summary?.totalScore, summary?.projectedScore) : {
       plan: "AgentReady Pro ($99/mo)", monthlyUsd: 99, freeMonthlyCompiles: FREE_MONTHLY_COMPILE_CAP,
       pricingUrl: appOrigin + "/pricing#upgrade-pro",
       checkoutUrl: polarCheckoutUrl,
@@ -1280,8 +1304,54 @@ async function routeRequest(
   }
 
   try {
-    if (method === "GET" && /^\/(?:api\/)?checkout(?:\/(?:pro|monthly|pro-monthly|agentready-pro))?\/?$/.test(path)) {
-      if (!target) {
+    if (path === "/purchases" && (method === "GET" || method === "POST")) {
+      const reference = session ? await sha256Hex(session) : "";
+      const access = await billing().purchases(reference);
+      let bodyHtml = "<h1>Your purchases</h1><p>Use the browser you paid with. If your payment is still processing, refresh this page in a moment.</p>";
+      if (access.domains.length) {
+        bodyHtml += `<section class="card"><h2>Domain Fix-Pack</h2><p>Each purchase locks to the first domain you download. You can download it again here.</p>
+          ${access.domains.map(domain => `<form class="audit-form" method="post" action="/api/v1/compile">
+          <input type="hidden" name="format" value="zip">
+          <input name="domain" aria-label="Fix-Pack domain" required placeholder="yourdomain.com" value="${escapeHtml(domain)}" ${domain ? "readonly" : ""}>
+          <button class="btn btn-sig">Download ZIP</button></form>`).join("")}</section>`;
+      }
+      if (access.agency) {
+        const monitor = env.AGENT_DO.getByName("monitor:" + reference);
+        if (method === "POST") {
+          if (request.headers.get("origin") !== origin) return jsonResponse({ok:false}, 403);
+          const form = await request.formData();
+          const domain = normalizeAndValidateDomain(String(form.get("domain")));
+          if (!domain.ok) return jsonResponse({ok:false, error: domain.error}, 400);
+          const remove = form.has("remove");
+          await monitor.monitor(reference, remove ? "" : domain.domain, remove ? domain.domain : "");
+          return Response.redirect(origin + "/purchases", 303);
+        }
+        const rows = await monitor.monitor(reference);
+        bodyHtml += `<section class="card"><h2>Agency Monitor · ${rows.length}/25</h2><p>Daily scores appear here, with the previous score for comparison.</p>
+          ${rows.length < 25 ? '<form class="audit-form" method="post"><input name="domain" required placeholder="client.com" aria-label="Client domain"><button class="btn btn-sig">Add domain</button></form>' : ""}
+          ${rows.map(row => `<form method="post" class="samples"><strong>${escapeHtml(row.domain)}</strong> ${row.previous ?? "–"} → ${row.score ?? (row.checked ? "Unavailable" : "Pending")}
+          <input type="hidden" name="domain" value="${escapeHtml(row.domain)}"><button class="btn btn-sec" name="remove">Remove</button></form>`).join("")}</section>`;
+      }
+      const page = htmlResponse(renderLayout({ title: "Your purchases | AgentReady", description: "Download your Fix-Pack and manage monitored sites.",
+        canonicalUrl: origin + path, currentPath: path, polarCheckoutUrl, bodyHtml }));
+      page.headers.set("Cache-Control", "private, no-store");
+      page.headers.set("X-Frame-Options", "DENY");
+      return page;
+    }
+    if (method === "GET" && /^\/(?:api\/)?checkout(?:\/(?:fix-pack|agency|pro|monthly|pro-monthly|agentready-pro))?\/?$/.test(path)) {
+      const tier = path.includes("/fix-pack") ? "fix-pack" : path.includes("/agency") ? "agency" : "pro";
+      const destination = tier === "pro" ? target : livePolarTarget(tier === "agency"
+        ? env.POLAR_AGENCY_29_CHECKOUT_URL : env.POLAR_FIXPACK_19_CHECKOUT_URL);
+      const product = tier === "agency" ? env.POLAR_AGENCY_29_PRODUCT_ID : env.POLAR_FIXPACK_19_PRODUCT_ID;
+      const sameLink = (other: unknown) => {
+        const url = livePolarTarget(other);
+        return destination && url && new URL(destination).pathname === new URL(url).pathname;
+      };
+      if (tier !== "pro" && (!destination || productTier(env, product ?? "") !== tier ||
+          sameLink(target) || sameLink(tier === "agency" ? env.POLAR_FIXPACK_19_CHECKOUT_URL : env.POLAR_AGENCY_29_CHECKOUT_URL))) {
+        return jsonResponse({ok: false, error: "Checkout unavailable.", pricingUrl: origin + "/pricing"}, 503);
+      }
+      if (!destination) {
         if (path.startsWith("/api/") || !request.headers.get("accept")?.includes("text/html")) {
           return jsonResponse({ ok: false, error: "Checkout unavailable.", wiseB2bUrl: appOrigin + "/b2b-agency-api" }, 503);
         }
@@ -1304,11 +1374,19 @@ async function routeRequest(
         request.headers.get("sec-fetch-dest") === "document";
       const agent = request.headers.get("user-agent")?.trim();
       const duplicate = /(?:^|;\s*)__Host-agentready-upgrade=1(?:;|$)/.test(request.headers.get("cookie") ?? "");
-      const headers = new Headers({ Location: target, "Cache-Control": "no-store" });
+      const headers = new Headers({ Location: destination, "Cache-Control": "no-store" });
+      if (tier !== "pro") {
+        if (url.origin !== origin) return Response.redirect(origin + "/checkout/" + tier, 307);
+        const checkout = new URL(destination);
+        const id = session || crypto.randomUUID();
+        checkout.searchParams.set("reference_id", await sha256Hex(id));
+        headers.set("Location", checkout.href);
+        headers.append("Set-Cookie", "__Host-ar-orders=" + id + "; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Lax");
+      }
       if (telemetryAllowed && !isHead && !speculative && navigation && !duplicate && agent &&
           !/bot|spider|crawler|preview|headless|mcpclient|python-requests|wget\//i.test(agent)) {
-        track({ kind: "funnel", stage: "upgrade_click", route: path, context: { tier: "pro" } });
-        headers.set("Set-Cookie", "__Host-agentready-upgrade=1; Max-Age=30; Path=/; Secure; HttpOnly; SameSite=Lax");
+        track({ kind: "funnel", stage: "upgrade_click", route: path, context: { tier } });
+        headers.append("Set-Cookie", "__Host-agentready-upgrade=1; Max-Age=30; Path=/; Secure; HttpOnly; SameSite=Lax");
       }
       return new Response(null, { status: 307, headers });
     }
@@ -1638,7 +1716,7 @@ async function routeRequest(
         return Response.redirect(`${appOrigin}/audit/${encodeURIComponent(result.report.domain)}`, 303);
       }
 
-      return jsonResponse({ ok: true, report: result.report }, 200);
+      return jsonResponse({ ok: true, report: result.report, projectedScore: result.projectedScore }, 200);
     }
 
     if (method === "GET" && ["/api/v1/billing/entitlement", "/api/v1/entitlement", "/api/entitlement"].includes(path)) {
@@ -1656,7 +1734,8 @@ async function routeRequest(
     if (method === "POST" && path === "/api/v1/compile") {
       let body: Record<string, unknown> | null;
       try {
-        body = (await request.json()) as Record<string, unknown> | null;
+        body = request.headers.get("content-type")?.startsWith("application/x-www-form-urlencoded")
+          ? Object.fromEntries(await request.formData()) : await request.json();
       } catch {
         return jsonResponse({ ok: false, error: "Invalid JSON request body." }, 400);
       }
@@ -1669,7 +1748,18 @@ async function routeRequest(
       const licenseKey = bearer || bodyKey || headerKey;
       const rawDomain = extractDomainInput(body);
 
+      const pack = body?.format === "zip";
+      const owner = pack && session && request.headers.get("origin") === origin ? await sha256Hex(session) : "";
+      const paymentRequired = () => jsonResponse({ ok: false, error: "A paid Fix-Pack for this domain is required." }, 403);
+      if (pack) {
+        const domain = normalizeAndValidateDomain(rawDomain);
+        if (!domain.ok) return jsonResponse({ ok: false, error: domain.error }, 400);
+        if (!owner) return paymentRequired();
+        const { domains } = await billing().purchases(owner);
+        if (!domains.includes(domain.domain) && !domains.includes("")) return paymentRequired();
+      }
       const compiled = await executeAndPersistCompile({
+        pack,
         rawDomain,
         licenseKey,
         billingSession: request.headers.get("cookie")?.match(/(?:^|;\s*)__Host-agentready=([a-f0-9-]{36})(?:;|$)/)?.[1],
@@ -1704,6 +1794,13 @@ async function routeRequest(
         );
       }
 
+      if (pack) {
+        const download = fixPack(compiled.bundle);
+        // Claim only after generating the archive. Concurrent claims serialize in the billing DO.
+        const domain = compiled.report.domain;
+        if (!(await billing().purchases(owner, domain)).domains.includes(domain)) return paymentRequired();
+        return download;
+      }
       if (!syntheticInput(body)) recordRun(compiled.report.domain, {
         totalScore: compiled.report.totalScore, rules: compiled.report.rules, afterScore: compiled.bundle.afterScore,
       });
@@ -1785,10 +1882,11 @@ async function routeRequest(
       const str = (value: unknown) => typeof value === "string" ? value.trim() : "";
       const field = (obj: unknown, name: string) =>
         obj && typeof obj === "object" ? str((obj as Record<string, unknown>)[name]) : "";
-      const productIds = [str(d.product_id), str(eventPayload.product_id), field(d.product, "id")].filter(Boolean);
+      const productIds = [str(d.product_id), str(eventPayload.product_id), field(d.product, "id"),
+        field(d.subscription, "product_id"), field(d.order, "product_id")].filter(Boolean);
       const productId = productIds[0] || "";
       const refund = ["refund.created", "refund.updated"].includes(eventType) && d.status === "succeeded";
-      if ((!productId && !refund) || productIds.some(id => id !== env.POLAR_PRODUCT_ID)) {
+      if ((!productId && !refund) || productIds.some(id => id !== productId || !productTier(env, id))) {
         return jsonResponse({ ok: true, ignored: "other_product" });
       }
       const isPayment = eventType === "subscription.active" || eventType === "order.paid";
@@ -1812,8 +1910,8 @@ async function routeRequest(
       const eventId = request.headers.get("webhook-signature")?.trim()
         ? request.headers.get("webhook-id")!
         : "body:" + btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", rawBody))));
-      const { recorded } = await env.AGENT_DO.getByName("__billing__").recordBillingEntitlement({
-        eventId, eventType, productId, active, domain: cleanDomain,
+      const { recorded, resumeMonitor } = await billing().recordBillingEntitlement({
+        eventId, eventType, productId, active, domain: cleanDomain, reference: field(d.metadata, "reference_id"),
         key: refund || (licenseOnly && active) ? "" : key,
         customer: refund ? "" : str(d.customer_id) || field(d.customer, "id"),
         subscription: eventType.startsWith("subscription.") ? str(d.id) : str(d.subscription_id),
@@ -1821,6 +1919,10 @@ async function routeRequest(
         expires: Number.isFinite(expires) ? expires : 0,
         changed: Number.isFinite(changed) ? changed : Date.now(),
       });
+      if (resumeMonitor) await env.AGENT_DO.getByName("monitor:" + resumeMonitor).resumeMonitor();
+      if (productId && productId !== env.POLAR_PRODUCT_ID) {
+        return jsonResponse({ ok: true, mode: "purchase", recorded });
+      }
       if (licenseOnly) return jsonResponse({ ok: true, mode: "license_key_activation" });
       return jsonResponse({
         ok: true,
