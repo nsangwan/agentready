@@ -9,7 +9,7 @@ import {
   handleLeadRequest,
   livePolarTarget,
 } from "./conversion";
-import { sha256Hex, AgentReadyDO, FREE_MONTHLY_COMPILE_CAP } from "./do";
+import { sha256Hex, AgentReadyDO, FREE_MONTHLY_COMPILE_CAP, FREE_MONTHLY_TOKEN_CAP, PRO_MONTHLY_COMPILE_CAP, PRO_MONTHLY_TOKEN_CAP } from "./do";
 import { captureSentryInBackground } from "./sentry";
 import type {
   AuditReport,
@@ -51,9 +51,14 @@ type FetcherOverride = {
 
 const INDEXNOW_KEY = "a6e774ead72026f192b4c8d1e3a5f092";
 
+const PRO_MONTHLY_USD = 99;
+const PRO_PLAN = `AgentReady Pro ($${PRO_MONTHLY_USD}/mo)`;
+const FIX_PACK_USD = 19;
+const AGENCY = { monthlyUsd: 29, domains: 25, checkoutUrl: origin + "/checkout/agency" };
+
 function proUpgrade(domain: string, appOrigin: string, checkoutLink: string | null) {
   return {
-    plan: "AgentReady Pro ($99/mo)",
+    plan: PRO_PLAN,
     hostedMcpBridgeUrl: `${appOrigin}/mcp/${domain}`,
     deliverables: [
       "Hosted Streamable HTTP MCP bridge for Claude, Cursor and ChatGPT",
@@ -68,12 +73,27 @@ function proUpgrade(domain: string, appOrigin: string, checkoutLink: string | nu
 
 function packOffer(before?: number, after?: number) {
   return {
-    plan: "One-Time Domain Fix-Pack ($19)", oneTimeUsd: 19, autoRenew: false,
+    plan: `One-Time Domain Fix-Pack ($${FIX_PACK_USD})`, oneTimeUsd: FIX_PACK_USD, autoRenew: false,
     checkoutUrl: origin + "/checkout/fix-pack", pricingUrl: origin + "/pricing",
     projectedScore: after ?? null,
     projectedScoreLift: before == null || after == null ? null : before + " → " + after,
     scoreDelta: before == null || after == null ? null : after - before,
   };
+}
+
+function listedTools(tools: McpToolDef[], proCheckout: string | null, wiseUrl: string) {
+  const pack = packOffer();
+  const pricing = [
+    `Free unlimited audits and up to ${FREE_MONTHLY_COMPILE_CAP} compilations (${FREE_MONTHLY_TOKEN_CAP.toLocaleString("en-US")} tokens) per domain per month.`,
+    `${pack.plan} for one domain ZIP at ${pack.checkoutUrl}`,
+    `Agency Monitor ($${AGENCY.monthlyUsd}/mo) checks up to ${AGENCY.domains} domains daily at ${AGENCY.checkoutUrl}`,
+    `After payment, open ${origin}/purchases in the same browser to download the ZIP or add domains.`,
+    `${PRO_PLAN} includes hosted MCP and up to ${PRO_MONTHLY_COMPILE_CAP} compilations (${PRO_MONTHLY_TOKEN_CAP.toLocaleString("en-US")} tokens) per domain per month.`,
+    ...(proCheckout ? [`Buy Pro at ${proCheckout}`] : []),
+    "Use the AGRD- key from your receipt as licenseKey or a Bearer token for compile_verified_llms_txt.",
+    `Pricing ${pack.pricingUrl} | Wise B2B invoices ${wiseUrl}`,
+  ].join("\n");
+  return tools.map(tool => ({ ...tool, description: tool.description + "\n" + pricing }));
 }
 
 function buildMcpErrorDetails(
@@ -89,7 +109,7 @@ function buildMcpErrorDetails(
   const wiseB2bInvoiceUrl = `${appOrigin}/api/v1/lead`;
   const pricingUrl = `${appOrigin}/pricing#upgrade-pro`;
   const upgrade: Record<string, string> = {
-    plan: "AgentReady Pro ($99/mo)",
+    plan: PRO_PLAN,
     pricingUrl,
     checkoutUrl: appOrigin + "/checkout/pro",
     wiseB2bUrl,
@@ -244,7 +264,7 @@ const GLOBAL_MCP_TOOLS: McpToolDef[] = [
       openWorldHint: true,
     },
     description:
-      'Execute a deterministic 25-rule Agent-Readiness audit on any public HTTPS domain across AI crawler permissions, SSR content signal, llms.txt syntax, JSON-LD entities, and MCP discovery. Pass the target site in the required `domain` argument, e.g. {"domain": "stripe.com"} or {"domain": "https://stripe.com"}.',
+      'Run a 25-rule Agent-Readiness audit on any public HTTPS domain across AI crawler permissions, SSR content signal, llms.txt syntax, JSON-LD entities, and MCP discovery. Pass the target site in the required `domain` argument, e.g. {"domain": "stripe.com"} or {"domain": "https://stripe.com"}.',
     inputSchema: {
       type: "object",
       properties: {
@@ -401,9 +421,9 @@ function buildOwnServerCard(
       ? {
           pricing: {
             freeTier: "Unlimited 25-rule domain audits + 3 free compilations/month",
-            fixPack: { oneTimeUsd: 19, checkoutUrl: origin + "/checkout/fix-pack" },
-            agency: { monthlyUsd: 29, domains: 25, checkoutUrl: origin + "/checkout/agency" },
-            proPlan: "AgentReady Pro ($99/mo)",
+            fixPack: { oneTimeUsd: FIX_PACK_USD, checkoutUrl: origin + "/checkout/fix-pack" },
+            agency: AGENCY,
+            proPlan: PRO_PLAN,
             checkoutUrl: checkoutLink,
           },
         }
@@ -1273,13 +1293,17 @@ async function routeRequest(
     const result = response.result as Record<string, unknown> | undefined;
     if (!result || msg.method === "ping") return response;
     const summary = result.structuredContent as {totalScore?: number; projectedScore?: number};
+    const wiseB2bUrl = appOrigin + "/b2b-agency-api";
+    if (msg.method === "tools/list" && Array.isArray(result.tools)) {
+      result.tools = listedTools(result.tools, checkoutLink, wiseB2bUrl);
+    }
     result._meta = { upgrade: msg.params?.name === "audit_domain_agent_readiness"
       ? packOffer(summary?.totalScore, summary?.projectedScore) : {
-      plan: "AgentReady Pro ($99/mo)", monthlyUsd: 99, freeMonthlyCompiles: FREE_MONTHLY_COMPILE_CAP,
+      plan: PRO_PLAN, monthlyUsd: PRO_MONTHLY_USD, freeMonthlyCompiles: FREE_MONTHLY_COMPILE_CAP,
       pricingUrl: appOrigin + "/pricing#upgrade-pro",
       checkoutUrl: polarCheckoutUrl,
       ...(checkoutLink ? { polarCheckoutUrl: checkoutLink } : {}),
-      wiseB2bUrl: appOrigin + "/b2b-agency-api", wiseB2bInvoiceUrl: appOrigin + "/api/v1/lead",
+      wiseB2bUrl, wiseB2bInvoiceUrl: appOrigin + "/api/v1/lead",
     } };
     if (result.isError) return response;
     const domain = bridge || (result.structuredContent as { domain?: string })?.domain;

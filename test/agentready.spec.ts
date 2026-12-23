@@ -57,6 +57,18 @@ describe("Domain migration", () => {
 function expectToolMetadata(tools: McpToolDef[], openWorldHint: boolean) {
   for (const tool of tools) {
     const readOnly = tool.name !== "compile_verified_llms_txt";
+    for (const detail of [
+      "Free unlimited audits", "3 compilations (12,000 tokens) per domain per month",
+      "One-Time Domain Fix-Pack ($19) for one domain ZIP at https://agentready.pistacks.com/checkout/fix-pack",
+      "Agency Monitor ($29/mo) checks up to 25 domains daily at https://agentready.pistacks.com/checkout/agency",
+      "https://agentready.pistacks.com/purchases in the same browser",
+      "AgentReady Pro ($99/mo)", "500 compilations (2,000,000 tokens) per domain per month",
+      "https://agentready.pistacks.com/checkout/pro", "AGRD-", "licenseKey", "Bearer",
+      "https://agentready.pistacks.com/pricing", "https://agentready.pistacks.com/b2b-agency-api",
+    ]) {
+      expect(tool.description, tool.name).toContain(detail);
+    }
+    expect(tool.description).not.toContain("buy.polar.sh");
     expect(tool.title).toMatch(/\S/);
     expect(tool.annotations).toEqual({
       title: tool.title,
@@ -1157,6 +1169,20 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
   it("omits Polar checkout URL in MCP responses when POLAR_CHECKOUT_URL is not configured", async () => {
     const noPolarEnv = { ...env, POLAR_CHECKOUT_URL: "" as Env["POLAR_CHECKOUT_URL"] };
     const ctx = createExecutionContext();
+    const listRes = await handleWorkerRequest(
+      new Request("https://agentready.pistacks.com/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 23, method: "tools/list" }),
+      }),
+      noPolarEnv,
+      ctx,
+    );
+    const list = await listRes.json<{ result: { tools: McpToolDef[] } }>();
+    for (const tool of list.result.tools) {
+      expect(tool.description).not.toContain("/checkout/pro");
+      expect(tool.description).toContain("https://agentready.pistacks.com/pricing");
+    }
     const errRes = await handleWorkerRequest(
       new Request("https://agentready.pistacks.com/mcp", {
         method: "POST",
