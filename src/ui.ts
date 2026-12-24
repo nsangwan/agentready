@@ -39,86 +39,110 @@ const ICONS = {
 };
 
 const COMPACT_CSS = `
-:root{--paper:#FAF9F5;--surface:#FFFFFF;--muted-bg:#F2F0E8;--ink:#111110;--ink-2:#3D3C38;--ink-3:#66645E;--line:#DDD9CE;--signal:#FFD400;--signal-hover:#F3C800;--pass:#146C43;--pass-bg:#E7F5EE;--warn:#8A5300;--warn-bg:#FFF5DB;--fail:#A61B1B;--fail-bg:#FCEBEC}
+:root{--bezel:#081521;--bezel-2:#0E2033;--bezel-line:#1D354D;--bezel-ink:#F1F5F9;--bezel-muted:#94A8BE;--cyan:#38BDF8;--paper:#F1F5F9;--surface:#FFFFFF;--muted-bg:#E8EEF5;--ink:#0F172A;--ink-2:#334155;--ink-3:#64748B;--line:#CBD5E1;--signal:#F5B700;--signal-hover:#E0A600;--pass:#0F6E43;--pass-bg:#E6F6EE;--warn:#925400;--warn-bg:#FEF3C7;--fail:#B42318;--fail-bg:#FEE4E2}
 *{box-sizing:border-box}
 html{-webkit-font-smoothing:antialiased;color-scheme:light;background:var(--paper);color:var(--ink);font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;line-height:1.55}
 body{margin:0}
 ::selection{background:var(--signal);color:var(--ink)}
-:focus-visible{outline:2px solid var(--ink);outline-offset:2px;box-shadow:0 0 0 4px var(--signal)}
-h1,h2,h3{text-wrap:balance;letter-spacing:-0.02em;line-height:1.2;margin:0 0 .6rem}
+:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+h1,h2,h3{text-wrap:balance;letter-spacing:-0.022em;line-height:1.18;margin:0 0 .6rem}
 p,li{text-wrap:pretty}
 .num{font-variant-numeric:tabular-nums}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88rem}
-.wrap{max-width:1120px;margin:0 auto;padding:0 1.25rem}
-.upgrade-choice{display:grid;gap:14px;min-width:0;max-width:100%}
-.price-feedback{font-size:.875rem;color:var(--ink-2);font-weight:400}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.86rem}
+.wrap{max-width:1160px;margin:0 auto;padding:0 1.25rem}
+.upgrade-choice{display:grid;gap:12px;min-width:0;max-width:100%}
+.price-feedback{font-size:.85rem;color:var(--ink-2);font-weight:400}
 .price-feedback summary{cursor:pointer;text-decoration:underline;text-underline-offset:3px}
 .price-feedback summary:hover{color:var(--ink)}
-.price-feedback form{display:grid;gap:.75rem;margin-top:.75rem;max-width:22rem}
+.price-feedback form{display:grid;gap:.7rem;margin-top:.7rem;max-width:22rem}
 .price-feedback label{display:grid;gap:.25rem;min-width:0}
-.price-feedback input,.price-feedback textarea{width:100%;min-width:0;padding:.6rem;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:1rem;background:var(--surface);color:var(--ink)}
+.price-feedback input,.price-feedback textarea{width:100%;min-width:0;padding:.55rem;border:1px solid var(--line);border-radius:7px;font:inherit;font-size:.95rem;background:var(--surface);color:var(--ink)}
 .price-feedback [role=status]:empty{display:none}
 .pro-actions:has(.upgrade-choice),.samples:has(.upgrade-choice){align-items:flex-start}
-.hdr{border-bottom:1px solid var(--line);background:var(--surface)}
+.hdr{background:var(--bezel);border-bottom:1px solid var(--bezel-line);color:var(--bezel-ink)}
 .hdr-in{display:flex;align-items:center;justify-content:space-between;gap:1rem;min-height:64px;flex-wrap:wrap;padding-block:.5rem}
-.brand{display:inline-flex;align-items:center;gap:.65rem;text-decoration:none;color:var(--ink);font-weight:700;font-size:1.08rem;min-height:40px}
-.brand img{width:32px;height:32px;border-radius:7px;outline:1px solid rgba(0,0,0,0.1);outline-offset:-1px}
-.nav{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap}
-.nav a{display:inline-flex;align-items:center;min-height:40px;padding:0 .75rem;border-radius:8px;color:var(--ink-2);text-decoration:none;font-size:.92rem;font-weight:500;transition-property:background-color,color;transition-duration:.15s}
-.nav a:hover,.nav a[aria-current="page"]{background:var(--muted-bg);color:var(--ink)}
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:.45rem;min-height:42px;padding:0 1rem;border-radius:8px;border:1px solid var(--ink);font-weight:600;font-size:.93rem;cursor:pointer;text-decoration:none;transition-property:transform,background-color,box-shadow;transition-duration:.14s;transition-timing-function:cubic-bezier(0.2,0,0,1)}
-.btn:active{transform:scale(0.96)}
-.btn-sig{background:var(--signal);color:var(--ink);box-shadow:0 1px 2px rgba(17,17,16,.08)}
+.brand{display:inline-flex;align-items:center;gap:.65rem;text-decoration:none;color:var(--bezel-ink);font-weight:750;font-size:1.06rem;min-height:40px}
+.brand img{width:30px;height:30px;border-radius:7px;outline:1px solid rgba(255,255,255,.18);outline-offset:-1px}
+.brand-tag{font-size:.72rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--cyan);padding:.16rem .45rem;border:1px solid var(--bezel-line);border-radius:4px;background:var(--bezel-2)}
+.nav{display:flex;align-items:center;gap:.3rem;flex-wrap:wrap}
+.nav a{display:inline-flex;align-items:center;min-height:38px;padding:0 .7rem;border-radius:7px;color:var(--bezel-muted);text-decoration:none;font-size:.89rem;font-weight:550;transition:background-color .15s,color .15s}
+.nav a:hover,.nav a[aria-current="page"]{background:var(--bezel-2);color:var(--bezel-ink)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:.45rem;min-height:42px;padding:0 .95rem;border-radius:8px;border:1px solid var(--ink);font-weight:650;font-size:.9rem;cursor:pointer;text-decoration:none;transition:transform .12s,background-color .14s}
+.btn:active{transform:scale(0.97)}
+.btn-sig{background:var(--signal);color:#0B1320;border-color:#C99500}
 .btn-sig:hover{background:var(--signal-hover)}
-.btn-ink{background:var(--ink);color:var(--paper)}
-.btn-ink:hover{background:#272725}
+.btn-ink{background:var(--ink);color:#FFFFFF}
+.btn-ink:hover{background:#1E293B}
 .btn-sec{background:var(--surface);color:var(--ink);border-color:var(--line)}
 .btn-sec:hover{background:var(--muted-bg);border-color:var(--ink-3)}
+.nav .btn-sig{color:#0B1320;font-weight:700}
 main.wrap{padding-block:1.5rem 4rem}
-.card{background:var(--surface);border-radius:16px;padding:1.25rem;box-shadow:0 1px 2px rgba(17,17,16,.05),0 0 0 1px rgba(17,17,16,.09)}
-.card+.card{margin-top:1.25rem}
+.radar-shell{background:linear-gradient(155deg,var(--bezel) 0%,var(--bezel-2) 100%);color:var(--bezel-ink);border:1px solid var(--bezel-line);border-radius:16px;padding:1.5rem;margin-bottom:1.5rem;box-shadow:0 16px 36px rgba(8,21,33,.18)}
+.radar-grid{display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,.95fr);gap:1.35rem;align-items:start}
+.kicker{display:inline-flex;align-items:center;gap:.45rem;font-size:.74rem;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--cyan);margin-bottom:.65rem}
+.kicker-dot{width:8px;height:8px;border-radius:999px;background:#10B981;box-shadow:0 0 0 3px rgba(16,185,129,.22)}
+.radar-shell h1{font-size:clamp(1.85rem,3.1vw,2.5rem);color:#FFFFFF;margin-bottom:.6rem}
+.radar-lead{font-size:1rem;color:#CBD5E1;margin:0 0 .9rem;max-width:62ch}
+.probe-box{background:rgba(8,21,33,.68);border:1px solid var(--bezel-line);border-radius:12px;padding:1rem}
+.audit-form{display:flex;gap:.55rem;flex-wrap:wrap;background:var(--bezel-2);padding:.45rem;border-radius:10px;border:1px solid var(--bezel-line)}
+.audit-form input{flex:1 1 230px;min-height:42px;padding:0 .85rem;border-radius:7px;border:1px solid #334E68;background:#FFFFFF;color:var(--ink);font-size:.96rem}
+.radar-shell .samples{color:var(--bezel-muted)}
+.radar-shell .chip{background:rgba(14,32,51,.9);border-color:#294663;color:#E2E8F0}
+.radar-shell .chip:hover{background:#17324D;border-color:var(--cyan)}
+.specimen{background:#06101A;border:1px solid var(--bezel-line);border-radius:12px;padding:1rem;font-size:.83rem}
+.spec-hdr{display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap;padding-bottom:.65rem;margin-bottom:.7rem;border-bottom:1px solid var(--bezel-line)}
+.spec-title{font-weight:700;color:#E2E8F0;letter-spacing:.03em;font-size:.78rem;text-transform:uppercase}
+.spec-delta{font-weight:700;color:#34D399;background:rgba(16,185,129,.14);border:1px solid rgba(52,211,153,.35);padding:.15rem .5rem;border-radius:5px;font-size:.76rem}
+.spec-list{display:grid;gap:.55rem;margin:0;padding:0;list-style:none}
+.spec-row{padding:.55rem .65rem;border-radius:8px;background:rgba(14,32,51,.72);border-left:3px solid var(--cyan)}
+.spec-row.is-fail{border-left-color:#F87171}
+.spec-row.is-fix{border-left-color:#34D399;background:rgba(16,185,129,.08)}
+.spec-top{display:flex;justify-content:space-between;gap:.5rem;font-weight:700;color:#F8FAFC;margin-bottom:.15rem}
+.spec-pts-bad{color:#FCA5A5}
+.spec-pts-good{color:#6EE7B7}
+.spec-note{color:#94A8BE;line-height:1.4;margin:0}
+.spec-note code{color:#E2E8F0;background:rgba(255,255,255,.07);padding:.05rem .3rem;border-radius:4px}
+.card{background:var(--surface);border-radius:14px;padding:1.25rem;border:1px solid var(--line);box-shadow:0 1px 3px rgba(15,23,42,.05)}
+.card+.card{margin-top:1.15rem}
 #live-result-mount{overflow-wrap:anywhere;scroll-margin-top:1rem}
-@media(max-width:600px){
-  .hdr-in{gap:.25rem}
-  .audit-form>*{width:100%;min-width:0}
-  .hero{grid-template-columns:minmax(0,1fr)}
-}
+@media(max-width:860px){.radar-grid{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){.hdr-in{gap:.25rem}.audit-form>*{width:100%;min-width:0}}
 #activation{margin-block:1.5rem}
 #activation summary{cursor:pointer;font-weight:650}
 #activation[open]{border-left:5px solid var(--signal)}
 #activation p{margin:.5rem 0 .9rem;color:var(--ink-2)}
+#activation .audit-form{background:var(--muted-bg);border-color:var(--line)}
 #activation [role=status]:not(:empty){margin-top:.75rem;font-weight:600}
-.pack-panel{display:flex;gap:1rem;flex-wrap:wrap;align-items:center;justify-content:space-between;background:var(--muted-bg);border-radius:12px;padding:1rem;margin-top:.75rem}
+.pack-panel{display:flex;gap:1rem;flex-wrap:wrap;align-items:center;justify-content:space-between;background:var(--muted-bg);border:1px solid var(--line);border-radius:12px;padding:1rem;margin-top:.75rem}
 .pack-panel>div:first-child{flex:1 1 320px}
 .pack-panel p{margin:0;color:var(--ink-2)}
 .pack-panel h3{margin-bottom:.3rem}
 .grid-3>.card+.card{margin-top:0}
-.nav .btn-sig{background:var(--signal);color:var(--ink)}
-.pro-panel{margin-top:1.25rem;padding:1rem;background:var(--muted-bg);border-radius:12px;overflow-wrap:anywhere}
-.hero{display:grid;gap:1.5rem;margin-bottom:2rem}
-.hero h1{font-size:clamp(1.85rem,3.4vw,2.65rem)}
-.lead{font-size:1.06rem;color:var(--ink-2);max-width:74ch;margin:0}
-.audit-form{display:flex;gap:.65rem;flex-wrap:wrap;background:var(--muted-bg);padding:.5rem;border-radius:14px}
-.audit-form input{flex:1 1 260px;min-height:44px;padding:0 .9rem;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font-size:1rem}
-.samples{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;margin-top:.65rem;font-size:.86rem;color:var(--ink-3)}
-.chip{display:inline-flex;align-items:center;min-height:40px;padding:0 .7rem;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font-size:.85rem;cursor:pointer;text-decoration:none;transition-property:transform,background-color;transition-duration:.14s}
+.pro-panel{margin-top:1.25rem;padding:1rem;background:var(--muted-bg);border:1px solid var(--line);border-radius:12px;overflow-wrap:anywhere}
+.hero{display:grid;gap:1.25rem;margin-bottom:1.5rem}
+.hero h1{font-size:clamp(1.8rem,3.2vw,2.45rem)}
+.lead{font-size:1.02rem;color:var(--ink-2);max-width:72ch;margin:0}
+.samples{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;margin-top:.65rem;font-size:.84rem;color:var(--ink-3)}
+.chip{display:inline-flex;align-items:center;min-height:36px;padding:0 .68rem;border-radius:7px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font-size:.83rem;cursor:pointer;text-decoration:none;transition:background-color .14s}
 .chip:hover{background:var(--muted-bg)}
-.chip:active{transform:scale(0.96)}
 .grid-3{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:1rem}
-.grid-5{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:.85rem}
+.grid-5{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:.8rem}
+.pillar-tile{background:var(--muted-bg);border:1px solid var(--line);padding:.9rem;border-radius:10px}
+.pillar-tile h3{font-size:.95rem;margin-bottom:.3rem}
+.pillar-tile p{font-size:.84rem;color:var(--ink-2);margin:0}
 .score-hero{display:flex;align-items:center;justify-content:space-between;gap:1.25rem;flex-wrap:wrap}
-.score-box{display:inline-flex;align-items:baseline;gap:.6rem;padding:.75rem 1.1rem;border-radius:10px;background:var(--muted-bg);border:1px solid var(--line)}
-.score-big{font-size:2.3rem;font-weight:800;line-height:1}
-.grade-pill{display:inline-flex;align-items:center;justify-content:center;padding:.2rem .55rem;border-radius:6px;font-weight:700;font-size:.9rem;background:var(--signal);color:var(--ink);border:1px solid var(--ink)}
-.st{display:inline-flex;align-items:center;gap:.35rem;padding:.2rem .55rem;border-radius:6px;font-size:.8rem;font-weight:700}
+.score-box{display:inline-flex;align-items:baseline;gap:.6rem;padding:.75rem 1.1rem;border-radius:10px;background:var(--bezel);color:#FFFFFF;border:1px solid var(--bezel-line)}
+.score-big{font-size:2.25rem;font-weight:800;line-height:1}
+.grade-pill{display:inline-flex;align-items:center;justify-content:center;padding:.2rem .55rem;border-radius:6px;font-weight:700;font-size:.86rem;background:var(--signal);color:#0B1320}
+.st{display:inline-flex;align-items:center;gap:.35rem;padding:.2rem .55rem;border-radius:6px;font-size:.78rem;font-weight:700}
 .st-pass{background:var(--pass-bg);color:var(--pass)}
 .st-warn{background:var(--warn-bg);color:var(--warn)}
 .st-fail{background:var(--fail-bg);color:var(--fail)}
 .table-wrapper{overflow:auto;max-inline-size:100%;container-type:inline-size;border-radius:10px;border:1px solid var(--line)}
-table{width:100%;border-collapse:separate;border-spacing:0;font-size:.91rem}
-caption{text-align:left;padding:.75rem 1rem;font-weight:700;background:var(--muted-bg);border-bottom:1px solid var(--line)}
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:.9rem}
+caption{text-align:left;padding:.7rem 1rem;font-weight:700;background:var(--muted-bg);border-bottom:1px solid var(--line)}
 thead{position:sticky;inset-block-start:0;z-index:1;background:var(--muted-bg)}
-th,td{text-align:left;padding:.7rem .9rem;border-bottom:1px solid var(--line);vertical-align:top}
+th,td{text-align:left;padding:.68rem .9rem;border-bottom:1px solid var(--line);vertical-align:top}
 tbody tr:last-child th,tbody tr:last-child td{border-bottom:none}
 tbody th{background:var(--surface);font-weight:600}
 @container (width < 640px){
@@ -129,32 +153,32 @@ tbody th{background:var(--surface);font-weight:600}
   td[data-label]::before{content:attr(data-label) ": ";font-weight:700;color:var(--ink-2)}
 }
 .tablist{display:flex;overflow-x:auto;border-bottom:1px solid var(--line);gap:.25rem}
-[role="tab"]{position:relative;flex:none;min-height:42px;padding:0 1rem;background:transparent;border:none;font-size:.92rem;font-weight:600;color:var(--ink-3);cursor:pointer}
+[role="tab"]{position:relative;flex:none;min-height:42px;padding:0 1rem;background:transparent;border:none;font-size:.9rem;font-weight:650;color:var(--ink-3);cursor:pointer}
 [role="tab"][aria-selected="true"]{color:var(--ink)}
 [role="tab"][aria-selected="true"]::after{content:"";position:absolute;inset:auto 0 0;border-block-end:3px solid var(--ink)}
 .panel-in{padding:1rem 0 0}
-pre{background:#161614;color:#F7F6F0;padding:1rem;border-radius:8px;overflow:auto;font-size:.84rem;line-height:1.5;margin:.5rem 0 0}
-.diff-banner{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding:1rem;border-radius:10px;background:var(--warn-bg);border:1px solid var(--ink)}
-.ftr{border-top:1px solid var(--line);padding:2rem 0;background:var(--surface);font-size:.88rem;color:var(--ink-3)}
+pre{background:var(--bezel);color:#E2E8F0;padding:1rem;border-radius:8px;overflow:auto;font-size:.83rem;line-height:1.5;margin:.5rem 0 0}
+.diff-banner{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding:1rem;border-radius:10px;background:var(--warn-bg);border:1px solid var(--warn)}
+.ftr{border-top:1px solid var(--line);padding:1.75rem 0;background:var(--surface);font-size:.86rem;color:var(--ink-3)}
 .ftr-in{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap}
-.ftr a{color:var(--ink-2);text-decoration:none;padding:.3rem .4rem}
+.ftr a{color:var(--ink-2);text-decoration:none;padding:.25rem .4rem}
 .ftr a:hover{text-decoration:underline}
-.err-box{padding:.85rem 1rem;border-radius:8px;background:var(--fail-bg);color:var(--fail);font-weight:600;margin-top:.75rem}
+.err-box{padding:.8rem 1rem;border-radius:8px;background:var(--fail-bg);color:var(--fail);font-weight:600;margin-top:.75rem}
 [hidden]{display:none !important}
 .checkout-banner{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding:1rem 1.25rem;margin-bottom:1.25rem;border-radius:12px;background:var(--pass-bg);border:1px solid var(--pass);color:var(--ink)}
 .checkout-banner strong{color:var(--pass)}
 .pro-actions{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin-top:.85rem}
-dialog.wise-dialog{width:min(520px,calc(100vw - 2rem));max-width:100%;border:1px solid var(--ink);border-radius:16px;padding:1.5rem;background:var(--surface);color:var(--ink);box-shadow:0 20px 50px rgba(17,17,16,.2)}
-dialog.wise-dialog::backdrop{background:rgba(17,17,16,.45)}
+dialog.wise-dialog{width:min(520px,calc(100vw - 2rem));max-width:100%;border:1px solid var(--ink);border-radius:14px;padding:1.5rem;background:var(--surface);color:var(--ink);box-shadow:0 20px 50px rgba(15,23,42,.25)}
+dialog.wise-dialog::backdrop{background:rgba(8,21,33,.55)}
 .wise-hdr{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem;margin-bottom:.75rem}
 .wise-form{display:grid;gap:.85rem;margin-top:1rem}
 .wise-row{display:grid;grid-template-columns:1fr 1fr;gap:.75rem}
 .wise-field{display:grid;gap:.3rem}
-.wise-field label{font-size:.88rem;font-weight:600;color:var(--ink)}
-.wise-field input,.wise-field select,.wise-field textarea{width:100%;min-height:42px;padding:.5rem .75rem;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:inherit;font-size:.94rem}
-.wise-field textarea{min-height:84px;resize:vertical}
+.wise-field label{font-size:.86rem;font-weight:600;color:var(--ink)}
+.wise-field input,.wise-field select,.wise-field textarea{width:100%;min-height:40px;padding:.5rem .75rem;border-radius:7px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:inherit;font-size:.93rem}
+.wise-field textarea{min-height:80px;resize:vertical}
 .wise-hp{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}
-.wise-status{font-size:.9rem;font-weight:600;margin-top:.25rem}
+.wise-status{font-size:.88rem;font-weight:600;margin-top:.25rem}
 .wise-status a{color:inherit;text-decoration:underline}
 @media(max-width:600px){.wise-row{grid-template-columns:1fr}}
 `;
@@ -227,14 +251,15 @@ export function renderLayout(opts: LayoutOptions): string {
   <header class="hdr">
     <div class="wrap hdr-in">
       <a class="brand" href="/">
-        <img src="/logo.png" alt="AgentReady brand mark" width="32" height="32">
+        <img src="/logo.png" alt="AgentReady brand mark" width="30" height="30">
         <span>AgentReady</span>
+        <span class="brand-tag mono">25-Rule Edge Probe</span>
       </a>
       <nav class="nav" aria-label="Primary navigation">
-        ${navLink("/", "Site Audit")}
+        ${navLink("/", "Live Probe")}
         ${navLink("/leaderboard", "Benchmark")}
         ${navLink("/b2b-agency-api", "Agencies")}
-        ${navLink("/docs", "MCP & API Docs")}
+        ${navLink("/docs", "MCP & API")}
         ${navLink("/pricing", "Pricing")}
         ${offer("fix-pack", "header")}
       </nav>
@@ -250,7 +275,7 @@ export function renderLayout(opts: LayoutOptions): string {
     </section>
     ${opts.bodyHtml}
     <details class="card" id="activation">
-      <summary>Activate Polar License Key</summary>
+      <summary>Activate Polar License Key (<code>AGRD-…</code>)</summary>
       <p>Paste the AGRD- key from your Polar customer portal to unlock AgentReady Pro in this browser.</p>
       <form class="audit-form" id="activate-license" method="post">
         <input type="password" aria-label="Polar license key" placeholder="AGRD-..." required maxlength="255" autocomplete="off">
@@ -310,12 +335,12 @@ export function renderLayout(opts: LayoutOptions): string {
   </dialog>
   <footer class="ftr">
     <div class="wrap ftr-in">
-      <div>AgentReady verifies 25 automated crawler, SSR, llms.txt, JSON-LD, and MCP discovery rules for B2B domains.<br>We keep scrubbed run diagnostics for 30 days to improve audit accuracy.</div>
+      <div>AgentReady probes live HTTP headers, crawler directives, SSR markup, <code>/llms.txt</code>, and MCP discovery across 25 rules.<br>Scrubbed probe diagnostics are retained for 30 days. Support: <a href="mailto:hello@pistacks.com">hello@pistacks.com</a></div>
       <div>
-        <a href="/docs">API Specs</a>
-        <a href="/docs">Documentation</a>
+        <a href="/docs">API &amp; MCP Docs</a>
+        <a href="/leaderboard">Benchmark</a>
         <a href="/pricing">Pricing</a>
-        <a href="/purchases">Your purchases</a>
+        <a href="/purchases">Purchases</a>
         <a href="/privacy">Privacy</a>
         <a href="/terms">Terms</a>
         <a href="https://hub.pistacks.com">by PiStack</a>
@@ -504,7 +529,6 @@ export function renderLayout(opts: LayoutOptions): string {
         });
       }
 
-      // Keep internal visits out of the server-side redirect counter, including template clones.
       try {
         if (navigator.webdriver || localStorage.getItem("pistack_internal") === "1" ||
             new URLSearchParams(location.search).get("internal") === "1") {
@@ -579,20 +603,20 @@ export function renderDynamicBadgeSvg(domain: string, score: number | null, grad
   const leftText = "Agent Readiness";
   const rightText = score !== null && grade ? `${score}/100 (${grade})` : "unverified";
 
-  let rightBg = "#4B5563";
+  let rightBg = "#475569";
   let rightFg = "#FFFFFF";
   if (score !== null) {
     if (score >= 80) {
-      rightBg = "#146C43";
+      rightBg = "#0F6E43";
       rightFg = "#FFFFFF";
     } else if (score >= 65) {
-      rightBg = "#FFD400";
-      rightFg = "#111110";
+      rightBg = "#F5B700";
+      rightFg = "#0B1320";
     } else if (score >= 50) {
-      rightBg = "#9A5B00";
+      rightBg = "#925400";
       rightFg = "#FFFFFF";
     } else {
-      rightBg = "#A61B1B";
+      rightBg = "#B42318";
       rightFg = "#FFFFFF";
     }
   }
@@ -608,11 +632,11 @@ export function renderDynamicBadgeSvg(domain: string, score: number | null, grad
   <title>${escapeHtml(ariaTitle)}</title>
   <clipPath id="r"><rect width="${totalWidth}" height="20" rx="4" fill="#fff"/></clipPath>
   <g clip-path="url(#r)">
-    <rect width="${leftWidth}" height="20" fill="#111110"/>
+    <rect width="${leftWidth}" height="20" fill="#081521"/>
     <rect x="${leftWidth}" width="${rightWidth}" height="20" fill="${rightBg}"/>
   </g>
   <g text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11" font-weight="600">
-    <text x="${leftCenter}" y="14" fill="#FAF9F5">${escapeHtml(leftText)}</text>
+    <text x="${leftCenter}" y="14" fill="#F1F5F9">${escapeHtml(leftText)}</text>
     <text x="${rightCenter}" y="14" fill="${rightFg}">${escapeHtml(rightText)}</text>
   </g>
 </svg>`;
@@ -668,7 +692,7 @@ function offer(tier: "agency" | "fix-pack", placement: string) {
 
 function packPanel() {
   return `<div class="pack-panel">
-    <div><h3>One-Time Domain Fix-Pack</h3><p>Get a PR-ready ZIP with llms.txt, robots.txt AI policy, an MCP server card and a JSON-LD patch. No auto-renewal.</p></div>
+    <div><h3>One-Time Domain Fix-Pack</h3><p>Download a PR-ready ZIP with verified <code>llms.txt</code>, <code>robots.txt</code> AI crawler policy, an MCP server card, and a JSON-LD patch. No auto-renewal.</p></div>
     ${offer("fix-pack", "audit-pack")}
   </div>`;
 }
@@ -679,11 +703,11 @@ function renderProPanel(domain: string, checkout: string): string {
     <p>Track daily score changes across client sites in <a href="/purchases">your purchases</a>.</p>
     ${offer("agency", "audit-agency")}
     <h3 style="margin-top:1.5rem">Keep <span data-domain>${escapeHtml(domain)}</span> agent-ready after every deploy · $99/mo</h3>
-    <p>Upgrade to AgentReady Pro to run up to 500 monthly self-verified compilations, receive weekly drift alerts across all 25 rules, and keep your hosted MCP bridge live for Claude, Cursor, and ChatGPT:<br>
+    <p>Upgrade to AgentReady Pro to run up to 500 monthly verified updates, receive weekly drift alerts across all 25 rules, and keep your hosted MCP bridge live for Claude, Cursor, and ChatGPT:<br>
       <code data-bridge>https://agentready.pistacks.com/mcp/${escapeHtml(domain)}</code></p>
     <ul>
-      <li>Weekly drift alerts across all 25 rules catch robots.txt changes and client-side rendering regressions before AI citations drop.</li>
-      <li>500 monthly self-verified <code>/llms.txt</code> and <code>/.well-known/mcp.json</code> compilations across your company domains.</li>
+      <li>Weekly drift alerts across all 25 rules catch <code>robots.txt</code> WAF blocks and empty client-side shell regressions before AI citations drop.</li>
+      <li>500 monthly verified <code>/llms.txt</code> and <code>/.well-known/mcp.json</code> updates across your domains.</li>
     </ul>
     <div class="pro-actions">
       <div class="upgrade-choice"><a class="btn btn-sig" href="${escapeHtml(checkout)}" data-upgrade-cta="post-audit-scorecard" data-polar-checkout="1" data-upgrade-tier="pro">Upgrade to Pro via Polar — $99/mo</a>${feedback}</div>
@@ -727,28 +751,54 @@ export function renderHomePage(opts: {
             </tr>`,
           )
           .join("")
-      : `<tr><th scope="row" colspan="6">Run your first live domain audit above to populate the verified benchmark table.</th></tr>`;
+      : `<tr><th scope="row" colspan="6">Run a live domain probe above to record the first public scorecard.</th></tr>`;
 
   const bodyHtml = `
-    <section class="hero">
-      <div>
-        <h1>${diagnostic?.title ?? "Can AI search read and cite your site?"}</h1>
-        <p class="lead">${diagnostic?.description ?? "Check AI crawler access, server-rendered content, llms.txt, JSON-LD and MCP discovery across 25 rules."}</p>
-        <p style="margin:.65rem 0 0">Pick a sample or enter your domain. In about 6 seconds, get a live score out of 100 and a report showing what to fix.</p>
-      </div>
-      <div class="card">
-        <button type="button" class="btn btn-sec" style="margin-bottom:.85rem" data-sample-domain="stripe.com">${ICONS.search} Try sample audit: stripe.com</button>
-        <form id="workbench-form" class="audit-form" action="/api/v1/audit" method="post">
-          <label for="domain-input" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)">Public domain to audit</label>
-          <input id="domain-input" name="domain" type="text" inputmode="url" autocomplete="url" required placeholder="Enter a public domain (e.g. stripe.com or docs.yourcompany.com)">
-          <button id="audit-submit" type="submit" class="btn btn-ink">${ICONS.search}<span>Run 25-Rule Live Audit</span></button>
-          <button id="compile-submit" type="button" class="btn btn-sig">${ICONS.bolt}<span>Audit + Compile Verified llms.txt &amp; MCP</span></button>
-        </form>
-        <div class="samples" aria-label="One-click sample domains">
-          <span>More samples</span>
-          ${sampleButtons}
+    <section class="radar-shell" aria-label="Live 25-rule AI crawler and MCP probe">
+      <div class="radar-grid">
+        <div>
+          <div class="kicker mono"><span class="kicker-dot" aria-hidden="true"></span><span>LIVE HTTP EDGE TELEMETRY · 6-SECOND CONCURRENT PROBE</span></div>
+          <h1>${diagnostic?.title ?? "Catch silent blocks hiding your site from AI search and coding agents"}</h1>
+          <p class="radar-lead">${diagnostic?.description ?? "One WAF rule, SPA router fallback, or empty client-rendered shell can wipe your docs out of ChatGPT Search, Claude, and Perplexity overnight. Probe live HTTP responses across 25 rules and generate verified fixes in seconds."}</p>
+          <div class="probe-box">
+            <button type="button" class="btn btn-sec" style="margin-bottom:.75rem" data-sample-domain="stripe.com">${ICONS.search}<span>Probe live sample: stripe.com</span></button>
+            <form id="workbench-form" class="audit-form" action="/api/v1/audit" method="post">
+              <label for="domain-input" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)">Public domain to audit</label>
+              <input id="domain-input" name="domain" type="text" inputmode="url" autocomplete="url" required placeholder="Enter public domain (e.g. stripe.com or docs.acme.io)">
+              <button id="audit-submit" type="submit" class="btn btn-ink">${ICONS.search}<span>Run 25-Rule Audit</span></button>
+              <button id="compile-submit" type="button" class="btn btn-sig">${ICONS.bolt}<span>Audit + Generate llms.txt &amp; MCP</span></button>
+            </form>
+            <div class="samples" aria-label="One-click sample domains">
+              <span>Live presets:</span>
+              ${sampleButtons}
+            </div>
+            <div id="workbench-status" aria-live="polite"></div>
+          </div>
         </div>
-        <div id="workbench-status" aria-live="polite"></div>
+        <aside class="specimen num" aria-label="Caught regression specimen trace">
+          <div class="spec-hdr">
+            <span class="spec-title mono">Caught Regression Trace · acmecloud.io</span>
+            <span class="spec-delta mono">53/100 (D) &rarr; 96/100 (A)</span>
+          </div>
+          <ul class="spec-list">
+            <li class="spec-row is-fail">
+              <div class="spec-top mono"><span>AR-02 / AR-03 · /robots.txt</span><span class="spec-pts-bad">&minus;8 pts</span></div>
+              <p class="spec-note">CDN migration left <code>Disallow: /</code> on <code>OAI-SearchBot</code> and <code>ClaudeBot</code>.</p>
+            </li>
+            <li class="spec-row is-fail">
+              <div class="spec-top mono"><span>AR-07 · Empty CSR App Shell</span><span class="spec-pts-bad">&minus;4 pts</span></div>
+              <p class="spec-note">Raw <code>GET /</code> returned <code>1.4%</code> visible text-to-HTML (<code>&lt;div id="root"&gt;</code> vs <code>&gt;=8%</code> floor).</p>
+            </li>
+            <li class="spec-row is-fail">
+              <div class="spec-top mono"><span>AR-11 · /llms.txt Soft-404</span><span class="spec-pts-bad">&minus;25 pts</span></div>
+              <p class="spec-note"><code>GET /llms.txt</code> served <code>HTTP 200 text/html</code> SPA router shell instead of Markdown.</p>
+            </li>
+            <li class="spec-row is-fix">
+              <div class="spec-top mono"><span>AR-11..25 · Verified Fix Bundle</span><span class="spec-pts-good">+43 pts</span></div>
+              <p class="spec-note">Generated spec-checked <code>/llms.txt</code> (25/25) + hosted <code>POST /mcp/acmecloud.io</code> bridge.</p>
+            </li>
+          </ul>
+        </aside>
       </div>
     </section>
 
@@ -756,49 +806,57 @@ export function renderHomePage(opts: {
     <div id="live-result-mount" aria-live="polite"></div>
 
     ${diagnostic ? `<section class="card">
-      <h2>What the ${diagnostic.title} checks</h2>
+      <h2>What the ${diagnostic.title} verifies</h2>
       ${checks.map(({ id, text }) => `<p><strong class="mono">${id}</strong> ${escapeHtml(text)}</p>`).join("")}
     </section>` : `
 
     <section class="card" aria-labelledby="pillars-heading">
-      <h2 id="pillars-heading">Five live verification pillars totaling 100 points</h2>
-      <p style="margin-top:0;color:var(--ink-2)">Every check inspects live HTTP responses, server-rendered HTML, crawler rules, and structured metadata in about 6 seconds.</p>
+      <div class="score-hero" style="margin-bottom:.85rem">
+        <div>
+          <h2 id="pillars-heading" style="margin-bottom:.2rem">Five live HTTP verification pillars (100 points)</h2>
+          <p style="margin:0;color:var(--ink-2);font-size:.92rem">Unauthenticated edge requests measure exactly what non-JS crawlers and MCP clients receive.</p>
+        </div>
+        <div class="samples" style="margin-top:0" aria-label="Focused diagnostic tools">
+          ${diagnostics.map(d => `<a class="chip" href="${d.path}">${d.title}</a>`).join("")}
+        </div>
+      </div>
       <div class="grid-5">
-        <div class="card" style="padding:1rem;border-radius:10px">
-          <h3 style="font-size:1rem">AI Crawler Access <span class="num">(20 pts)</span></h3>
-          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Verifies <code>/robots.txt</code> reachability, explicit <code>GPTBot</code>, <code>OAI-SearchBot</code>, <code>ClaudeBot</code>, and <code>PerplexityBot</code> grants, plus <code>Sitemap:</code> index pointers.</p>
+        <div class="pillar-tile">
+          <h3>1. AI Crawlers <span class="num">(20)</span></h3>
+          <p><code>AR-01..05</code>: <code>/robots.txt</code> plaintext status, <code>GPTBot</code>, <code>OAI-SearchBot</code>, <code>ClaudeBot</code>, <code>PerplexityBot</code>, and <code>Sitemap:</code> pointers.</p>
         </div>
-        <div class="card" style="padding:1rem;border-radius:10px">
-          <h3 style="font-size:1rem">SSR &amp; Content Signal <span class="num">(20 pts)</span></h3>
-          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Measures raw server-rendered visible text-to-HTML ratio (<code>&gt;= 8%</code> vs empty CSR shells), semantic <code>&lt;h1&gt;</code>/<code>&lt;main&gt;</code> landmarks, and canonical URLs.</p>
+        <div class="pillar-tile">
+          <h3>2. SSR Signal <span class="num">(20)</span></h3>
+          <p><code>AR-06..10</code>: <code>&gt;= 8%</code> visible text-to-HTML ratio vs empty JS shells, semantic <code>&lt;h1&gt;</code>/<code>&lt;main&gt;</code>, meta summary, and canonical URL.</p>
         </div>
-        <div class="card" style="padding:1rem;border-radius:10px">
-          <h3 style="font-size:1rem">llms.txt Standard <span class="num">(25 pts)</span></h3>
-          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Rejects HTML soft-404s and checks strict Markdown H1 title, <code>&gt; Summary</code> blockquote, H2 sections, absolute links, and <code>&lt; 32 KB</code> context size.</p>
+        <div class="pillar-tile">
+          <h3>3. llms.txt <span class="num">(25)</span></h3>
+          <p><code>AR-11..16</code>: Rejects HTML soft-404s; enforces <code># Title</code>, <code>&gt; Summary</code>, <code>## Sections</code>, absolute links, and <code>&lt; 32 KB</code> budget.</p>
         </div>
-        <div class="card" style="padding:1rem;border-radius:10px">
-          <h3 style="font-size:1rem">Entity &amp; API Schemas <span class="num">(15 pts)</span></h3>
-          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Parses JSON-LD <code>Organization</code> / <code>SoftwareApplication</code> graphs, OpenGraph summaries, and machine-readable <code>/sitemap.xml</code> or <code>/openapi.json</code> specs.</p>
+        <div class="pillar-tile">
+          <h3>4. Entity Graph <span class="num">(15)</span></h3>
+          <p><code>AR-17..20</code>: Valid JSON-LD <code>Organization</code> / <code>SoftwareApplication</code> nodes, OpenGraph tags, and <code>/sitemap.xml</code> or <code>/openapi.json</code>.</p>
         </div>
-        <div class="card" style="padding:1rem;border-radius:10px">
-          <h3 style="font-size:1rem">MCP Tool Readiness <span class="num">(20 pts)</span></h3>
-          <p style="font-size:.88rem;color:var(--ink-2);margin:0">Audits <code>/.well-known/mcp.json</code> JSON validity, <code>streamable-http</code> transport URLs, cross-origin CORS headers, tool schemas, and auth contacts.</p>
+        <div class="pillar-tile">
+          <h3>5. MCP Discovery <span class="num">(20)</span></h3>
+          <p><code>AR-21..25</code>: <code>/.well-known/mcp.json</code> validity, <code>streamable-http</code> endpoint, CORS headers, tool schemas, and auth contact.</p>
         </div>
       </div>
     </section>
 
     `}
 
-    <nav class="card samples" aria-label="Diagnostic tools">
+    ${diagnostic ? `<nav class="card samples" aria-label="Diagnostic tools">
       ${diagnostics.map(d => `<a class="chip" href="${d.path}">${d.title}</a>`).join("")}
-    </nav>
-    <section class="card" style="margin-top:1.25rem" aria-labelledby="bench-heading">
-      <div class="score-hero" style="margin-bottom:1rem">
+    </nav>` : ""}
+
+    <section class="card" aria-labelledby="bench-heading">
+      <div class="score-hero" style="margin-bottom:.9rem">
         <div>
           <h2 id="bench-heading" style="margin-bottom:.2rem">Live B2B Agent-Readiness Benchmark</h2>
-          <p style="margin:0;color:var(--ink-2);font-size:.93rem">Recent live domain audits. Click any domain to view its full 25-check scorecard.</p>
+          <p style="margin:0;color:var(--ink-2);font-size:.92rem">Recent verified public scorecards. Click any hostname for rule-by-rule HTTP evidence.</p>
         </div>
-        <a class="btn btn-sec" href="/leaderboard">View Full Benchmark ${ICONS.arrowRight}</a>
+        <a class="btn btn-sec" href="/leaderboard">Full Benchmark &amp; Head-to-Head ${ICONS.arrowRight}</a>
       </div>
       <div tabindex="0" role="region" aria-labelledby="home-bench-caption" class="table-wrapper">
         <table>
@@ -822,12 +880,12 @@ export function renderHomePage(opts: {
 
     <section class="card" aria-labelledby="pro-cta-heading">
       <div class="score-hero">
-        <div style="max-width:66ch">
-          <h2 id="pro-cta-heading">Deploy continuous llms.txt &amp; hosted MCP endpoints with AgentReady Pro ($99/mo)</h2>
-          <p style="margin:0;color:var(--ink-2)">Free domains include instant 25-rule scorecards, README SVG badges, and up to 3 monthly AI compiler dry-runs. Upgrade to AgentReady Pro ($99/mo) with an <code>AGRD</code> license key for 500 monthly updates, weekly regression alerts, production hosted <code>POST /mcp/:domain</code> bridges, and drift monitoring.</p>
+        <div style="max-width:64ch">
+          <h2 id="pro-cta-heading">Ship hosted MCP bridges &amp; weekly regression alerts with Pro ($99/mo)</h2>
+          <p style="margin:0;color:var(--ink-2);font-size:.93rem">Free audits include shareable 25-rule scorecards, dynamic README SVG badges, and 3 monthly fix previews per domain. Upgrade to Pro ($99/mo) for 500 monthly updates, production <code>POST /mcp/:domain</code> endpoints, and deploy-drift alerts—or grab a one-time $19 Fix-Pack ZIP.</p>
         </div>
         <div class="pro-actions" style="margin-top:0">
-          <div class="upgrade-choice"><a class="btn btn-sec" href="${escapeHtml(opts.polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="home_card">Activate AgentReady Pro — $99/mo ${ICONS.arrowRight}</a>${feedback}</div>
+          <div class="upgrade-choice"><a class="btn btn-sig" href="${escapeHtml(opts.polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="home_card">Activate AgentReady Pro — $99/mo ${ICONS.arrowRight}</a>${feedback}</div>
           <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="pro">Request Wise B2B invoice</button>
         </div>
       </div>
@@ -857,7 +915,7 @@ export function renderHomePage(opts: {
           samples.forEach(function(btn) { btn.disabled = true; });
           auditBtn.disabled = true;
           compileBtn.disabled = true;
-          statusEl.innerHTML = '<p style="margin:.75rem 0 0;font-weight:600">Probing live HTTPS endpoints (/ , /robots.txt, /sitemap.xml, /llms.txt, /.well-known/mcp.json, /openapi.json)...</p>';
+          statusEl.innerHTML = '<p style="margin:.75rem 0 0;font-weight:600;color:#E2E8F0">Probing live HTTPS endpoints (/, /robots.txt, /sitemap.xml, /llms.txt, /.well-known/mcp.json, /openapi.json)…</p>';
 
           try {
             var endpoint = withCompile ? "/api/v1/compile" : "/api/v1/audit";
@@ -882,7 +940,7 @@ export function renderHomePage(opts: {
             html += '<div class="score-box num"><span class="score-big">' + rep.totalScore + '</span><span>/100</span><span class="grade-pill">Grade ' + esc(rep.grade) + '</span></div>';
             html += '</div>';
 
-            html += '<p class="num"><strong>Projected score</strong> · ' + rep.totalScore + ' → ' + (bun ? bun.afterScore : data.projectedScore) + ' / 100</p>';
+            html += '<p class="num"><strong>Projected score after remediation</strong> · ' + rep.totalScore + ' → ' + (bun ? bun.afterScore : data.projectedScore) + ' / 100</p>';
             html += ${JSON.stringify(packPanel())};
             rep.rules.forEach(function(rule) {
               if (focusRules.includes(rule.id)) {
@@ -891,15 +949,15 @@ export function renderHomePage(opts: {
             });
             if (bun) {
               html += '<div class="diff-banner num" style="margin-top:1rem">';
-              html += '<div><strong>Self-Verified Remediation Diff:</strong> Before <strong>' + bun.beforeScore + '/100 (' + esc(bun.beforeGrade) + ')</strong> &rarr; After <strong>' + bun.afterScore + '/100 (' + esc(bun.afterGrade) + ')</strong> (+' + bun.scoreDelta + ' pts verified across all 25 checks)</div>';
-              html += '<a class="btn btn-ink" href="' + scorecardUrl + '">Open Full Scorecard &amp; Artifacts</a>';
+              html += '<div><strong>Verified Before &rarr; After Diff:</strong> <strong>' + bun.beforeScore + '/100 (' + esc(bun.beforeGrade) + ')</strong> &rarr; <strong>' + bun.afterScore + '/100 (' + esc(bun.afterGrade) + ')</strong> (+' + bun.scoreDelta + ' pts verified across all 25 rules)</div>';
+              html += '<a class="btn btn-ink" href="' + scorecardUrl + '">Open Full 25-Rule Scorecard</a>';
               html += '</div>';
-              html += '<div style="margin-top:1rem"><h3 style="font-size:1rem">Compiled /llms.txt (25/25 verified)</h3><pre id="wb-llms">' + esc(bun.llmsTxt) + '</pre></div>';
-              html += '<div style="margin-top:1rem"><h3 style="font-size:1rem">Compiled /.well-known/mcp.json + Hosted Bridge (' + esc(bun.hostedMcpEndpoint) + ')</h3><pre id="wb-mcp">' + esc(bun.mcpManifestJson) + '</pre></div>';
+              html += '<div style="margin-top:1rem"><h3 style="font-size:1rem">Verified /llms.txt (25/25 points)</h3><pre id="wb-llms">' + esc(bun.llmsTxt) + '</pre></div>';
+              html += '<div style="margin-top:1rem"><h3 style="font-size:1rem">Verified /.well-known/mcp.json + Hosted Bridge (' + esc(bun.hostedMcpEndpoint) + ')</h3><pre id="wb-mcp">' + esc(bun.mcpManifestJson) + '</pre></div>';
             } else {
               html += '<div style="display:flex;gap:.65rem;flex-wrap:wrap;margin-top:1rem">';
               html += '<a class="btn btn-ink" href="' + scorecardUrl + '">Open Permanent 25-Rule Scorecard</a>';
-              html += '<button type="button" class="btn btn-sig" id="inline-compile-btn">Compile Verified llms.txt &amp; Hosted MCP Bridge</button>';
+              html += '<button type="button" class="btn btn-sig" id="inline-compile-btn">Generate Verified llms.txt &amp; Hosted MCP Bridge</button>';
               html += '</div>';
             }
             html += '</section>';
@@ -949,7 +1007,7 @@ export function renderHomePage(opts: {
   return renderLayout({
     title: diagnostic ? diagnostic.title + " | AgentReady" : "AgentReady — Check If AI Search & Agents Can Read Your Site",
     description: diagnostic?.description ??
-      "Audit any B2B domain across 25 automated AI crawler, SSR, llms.txt, JSON-LD, and MCP rules, and compile a self-verified llms.txt + hosted MCP endpoint.",
+      "Audit any public domain across 25 AI crawler, SSR, llms.txt, JSON-LD, and MCP discovery rules, and generate a verified llms.txt + hosted MCP bridge.",
     canonicalUrl: opts.appOrigin + (diagnostic?.path ?? "/"),
     currentPath: diagnostic?.path ?? "/",
     polarCheckoutUrl: opts.polarCheckoutUrl,
@@ -973,10 +1031,10 @@ export function renderAuditScorecardPage(opts: {
       const afterP = bundle?.afterPillars.find((ap) => ap.id === p.id);
       const deltaNote =
         afterP && afterP.pointsEarned > p.pointsEarned
-          ? `<div class="num" style="font-size:.82rem;color:var(--pass);font-weight:700;margin-top:.25rem">Compiled: ${afterP.pointsEarned}/${afterP.maxPoints} (+${afterP.pointsEarned - p.pointsEarned})</div>`
+          ? `<div class="num" style="font-size:.82rem;color:var(--pass);font-weight:700;margin-top:.25rem">Verified Fix: ${afterP.pointsEarned}/${afterP.maxPoints} (+${afterP.pointsEarned - p.pointsEarned})</div>`
           : "";
-      return `<div class="card" style="padding:1rem;border-radius:10px">
-        <div style="font-size:.88rem;color:var(--ink-2);font-weight:600">${escapeHtml(p.title)}</div>
+      return `<div class="pillar-tile">
+        <div style="font-size:.86rem;color:var(--ink-2);font-weight:650">${escapeHtml(p.title)}</div>
         <div class="num" style="font-size:1.55rem;font-weight:800;margin-top:.2rem">${p.pointsEarned}<span style="font-size:.95rem;color:var(--ink-3)">/${p.maxPoints}</span></div>
         ${deltaNote}
       </div>`;
@@ -1004,12 +1062,12 @@ export function renderAuditScorecardPage(opts: {
           <span>${bundle.beforeScore}/100 (${escapeHtml(bundle.beforeGrade)})</span>
           &rarr;
           <strong>${bundle.afterScore}/100 (${escapeHtml(bundle.afterGrade)})</strong>
-          <span class="st st-pass" style="margin-left:.4rem">+${bundle.scoreDelta} pts self-verified</span>
+          <span class="st st-pass" style="margin-left:.4rem">+${bundle.scoreDelta} pts verified</span>
         </div>
         <div class="mono" style="font-size:.83rem">Hosted MCP: ${escapeHtml(bundle.hostedMcpEndpoint)}</div>
       </div>
       <div class="tabs">
-        <div role="tablist" class="tablist" aria-label="Compiled Agent-Readiness artifacts">
+        <div role="tablist" class="tablist" aria-label="Verified remediation files">
           <button type="button" role="tab" id="tab-llms" aria-selected="true">Verified /llms.txt (25/25)</button>
           <button type="button" role="tab" id="tab-mcp" aria-selected="false">/.well-known/mcp.json (20/20)</button>
           <button type="button" role="tab" id="tab-curl" aria-selected="false">Test Hosted MCP Bridge</button>
@@ -1017,7 +1075,7 @@ export function renderAuditScorecardPage(opts: {
         <div role="tabpanel" aria-labelledby="tab-llms" tabindex="0">
           <div class="panel-in">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap">
-              <span>Drop into <code>public/llms.txt</code> at <code>${escapeHtml(report.originUrl)}/llms.txt</code> with <code>Content-Type: text/markdown; charset=utf-8</code>.</span>
+              <span>Serve at <code>${escapeHtml(report.originUrl)}/llms.txt</code> with <code>Content-Type: text/markdown; charset=utf-8</code>.</span>
               <button type="button" class="btn btn-sec" data-copy-target="compiled-llms-code">${ICONS.copy}<span>Copy llms.txt</span></button>
             </div>
             <pre id="compiled-llms-code">${escapeHtml(bundle.llmsTxt)}</pre>
@@ -1026,7 +1084,7 @@ export function renderAuditScorecardPage(opts: {
         <div role="tabpanel" aria-labelledby="tab-mcp" hidden="until-found">
           <div class="panel-in">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap">
-              <span>Publish at <code>${escapeHtml(report.originUrl)}/.well-known/mcp.json</code> with <code>Access-Control-Allow-Origin: *</code> pointing to your hosted Streamable HTTP bridge.</span>
+              <span>Serve at <code>${escapeHtml(report.originUrl)}/.well-known/mcp.json</code> with <code>Access-Control-Allow-Origin: *</code>.</span>
               <button type="button" class="btn btn-sec" data-copy-target="compiled-mcp-code">${ICONS.copy}<span>Copy mcp.json</span></button>
             </div>
             <pre id="compiled-mcp-code">${escapeHtml(bundle.mcpManifestJson)}</pre>
@@ -1042,14 +1100,14 @@ export function renderAuditScorecardPage(opts: {
         </div>
       </div>
     `
-    : `<p style="margin:0 0 1rem;color:var(--ink-2)">Compile a spec-compliant <code>/llms.txt</code> and <code>/.well-known/mcp.json</code> + live hosted Streamable HTTP MCP server (<code>${escapeHtml(appOrigin)}/mcp/${escapeHtml(report.domain)}</code>). AgentReady immediately dry-runs all 25 verifier rules against the generated artifacts to prove your exact After Score.</p>`;
+    : `<p style="margin:0 0 1rem;color:var(--ink-2)">Generate a spec-checked <code>/llms.txt</code> and <code>/.well-known/mcp.json</code> plus a live hosted Streamable HTTP MCP bridge (<code>${escapeHtml(appOrigin)}/mcp/${escapeHtml(report.domain)}</code>). AgentReady dry-runs all 25 rules against the generated files to prove your After Score.</p>`;
 
   const bodyHtml = `
     <section class="card">
       <div class="score-hero">
         <div>
           <h1 style="font-size:clamp(1.55rem,2.8vw,2.15rem);margin-bottom:.35rem">Agent-Readiness Scorecard: <span class="mono">${escapeHtml(report.domain)}</span></h1>
-          <p style="margin:0;color:var(--ink-2)">Verified against 25 automated rules at <span class="num">${escapeHtml(report.auditedAt)}</span> &middot; Target origin <a href="${escapeHtml(report.originUrl)}" rel="noopener">${escapeHtml(report.originUrl)}</a></p>
+          <p style="margin:0;color:var(--ink-2)">Verified against 25 rules at <span class="num">${escapeHtml(report.auditedAt)}</span> &middot; Origin <a href="${escapeHtml(report.originUrl)}" rel="noopener">${escapeHtml(report.originUrl)}</a></p>
           <div style="margin-top:.75rem">
             <img src="/badge/${escapeHtml(report.domain)}.svg" alt="Agent Readiness badge for ${escapeHtml(report.domain)}" height="20">
           </div>
@@ -1068,9 +1126,9 @@ export function renderAuditScorecardPage(opts: {
 
     <section class="card" aria-labelledby="compiler-section-heading">
       <div class="score-hero" style="margin-bottom:.85rem">
-        <h2 id="compiler-section-heading" style="margin:0">Verified llms.txt &amp; Hosted Streamable HTTP MCP Compiler</h2>
+        <h2 id="compiler-section-heading" style="margin:0">Verified llms.txt &amp; Hosted Streamable HTTP MCP Generator</h2>
         <div style="display:flex;gap:.5rem;flex-wrap:wrap">
-          <button type="button" id="scorecard-compile-btn" class="btn btn-sig">${ICONS.bolt}<span>${bundle ? "Recompile Verified llms.txt & MCP Bridge" : "Compile Verified llms.txt & Hosted MCP Bridge"}</span></button>
+          <button type="button" id="scorecard-compile-btn" class="btn btn-sig">${ICONS.bolt}<span>${bundle ? "Regenerate Verified llms.txt & MCP Bridge" : "Generate Verified llms.txt & Hosted MCP Bridge"}</span></button>
         </div>
       </div>
       <div id="compile-feedback" aria-live="polite"></div>
@@ -1083,14 +1141,14 @@ export function renderAuditScorecardPage(opts: {
     <section class="card" aria-labelledby="rules-table-heading">
       <div class="score-hero" style="margin-bottom:.85rem">
         <div>
-          <h2 id="rules-table-heading" style="margin-bottom:.2rem">Full 25-Rule automated Audit Breakdown</h2>
-          <p style="margin:0;color:var(--ink-2);font-size:.92rem">Every rule reports measured HTTP evidence and concrete engineering remediation instructions.</p>
+          <h2 id="rules-table-heading" style="margin-bottom:.2rem">25-Rule HTTP Evidence &amp; Remediation Ledger</h2>
+          <p style="margin:0;color:var(--ink-2);font-size:.92rem">Every rule reports measured HTTP response evidence and exact engineering fixes.</p>
         </div>
-        <button type="button" id="reaudit-btn" class="btn btn-sec">${ICONS.search}<span>Re-run Live Fetch</span></button>
+        <button type="button" id="reaudit-btn" class="btn btn-sec">${ICONS.search}<span>Re-run Live Probe</span></button>
       </div>
       <div tabindex="0" role="region" aria-labelledby="rules-caption" class="table-wrapper">
         <table>
-          <caption id="rules-caption">25 automated Agent-Readiness rules evaluated on ${escapeHtml(report.domain)}</caption>
+          <caption id="rules-caption">25 Agent-Readiness rules evaluated on ${escapeHtml(report.domain)}</caption>
           <thead>
             <tr>
               <th scope="col">ID</th>
@@ -1112,7 +1170,7 @@ export function renderAuditScorecardPage(opts: {
       <div class="score-hero">
         <div>
           <h2 id="badge-embed-heading" style="margin-bottom:.2rem">Embed Verified Agent-Readiness Badge in README or Docs</h2>
-          <p style="margin:0;color:var(--ink-2);font-size:.92rem">Dynamic edge-cached SVG reflects your latest live audit score and links prospects directly to this verification report.</p>
+          <p style="margin:0;color:var(--ink-2);font-size:.92rem">Edge-cached SVG reflects your latest live audit score and links straight to this public report.</p>
         </div>
         <button type="button" class="btn btn-sec" data-copy-target="badge-md-snippet">${ICONS.copy}<span>Copy Markdown Badge</span></button>
       </div>
@@ -1129,7 +1187,7 @@ export function renderAuditScorecardPage(opts: {
         if (compileBtn) {
           compileBtn.addEventListener("click", async function() {
             compileBtn.disabled = true;
-            feedback.innerHTML = '<p style="font-weight:600">Synthesizing spec-compliant /llms.txt + /.well-known/mcp.json and dry-running all 25 verifier rules...</p>';
+            feedback.innerHTML = '<p style="font-weight:600">Generating spec-compliant /llms.txt + /.well-known/mcp.json and dry-running all 25 rules…</p>';
             try {
               var res = await fetch(runEndpoint("/api/v1/compile"), {
                 method: "POST",
@@ -1140,7 +1198,7 @@ export function renderAuditScorecardPage(opts: {
               if (!res.ok || !data.ok) {
                 var div = document.createElement("div");
                 div.className = "err-box";
-                div.textContent = data.error || "Compilation quota or error.";
+                div.textContent = data.error || "Quota reached or generation error.";
                 feedback.innerHTML = "";
                 feedback.appendChild(div);
                 compileBtn.disabled = false;
@@ -1148,7 +1206,7 @@ export function renderAuditScorecardPage(opts: {
               }
               window.location.reload();
             } catch (e) {
-              feedback.innerHTML = '<div class="err-box">Network error during compilation.</div>';
+              feedback.innerHTML = '<div class="err-box">Network error while generating bundle.</div>';
               compileBtn.disabled = false;
             }
           });
@@ -1200,7 +1258,7 @@ export function renderLeaderboardPage(opts: {
               <td class="num" data-label="llms.txt">${e.llmsTxtScore}/25</td>
               <td class="num" data-label="Structured">${e.structuredScore}/15</td>
               <td class="num" data-label="MCP">${e.mcpScore}/20</td>
-              <td class="num" data-label="After Compile">${e.compiledAfterScore !== null ? `<strong>${e.compiledAfterScore}/100</strong>` : `<a href="/audit/${escapeHtml(e.domain)}">Compile</a>`}</td>
+              <td class="num" data-label="After Fix">${e.compiledAfterScore !== null ? `<strong>${e.compiledAfterScore}/100</strong>` : `<a href="/audit/${escapeHtml(e.domain)}">Inspect</a>`}</td>
             </tr>`,
           )
           .join("")
@@ -1216,7 +1274,7 @@ export function renderLeaderboardPage(opts: {
         <a class="btn btn-ink" href="/">${ICONS.search}<span>Audit Another Domain</span></a>
       </div>
       <h2>Head-to-head comparisons</h2>
-      <form id="compare" class="audit-form">
+      <form id="compare" class="audit-form" style="background:var(--muted-bg);border-color:var(--line)">
         <input required name="first" aria-label="First domain" placeholder="cloudflare.com" spellcheck="false">
         <input required name="second" aria-label="Second domain" placeholder="stripe.com" spellcheck="false">
         <button class="btn btn-sig">Compare domains</button>
@@ -1244,7 +1302,7 @@ export function renderLeaderboardPage(opts: {
               <th scope="col">llms.txt</th>
               <th scope="col">Entities</th>
               <th scope="col">MCP</th>
-              <th scope="col">Compiled After</th>
+              <th scope="col">Verified After</th>
             </tr>
           </thead>
           <tbody>
@@ -1271,7 +1329,7 @@ export function renderPricingPage(opts: { appOrigin: string; polarCheckoutUrl: s
     <section class="hero">
       <div>
         <h1>Audit free. Choose how to ship your fixes.</h1>
-        <p class="lead">Run unlimited free audits with shareable scorecards, SVG badges and 3 compiler previews per domain each month. After checkout, open <a href="/purchases">your purchases</a> in the same browser for downloads and monitoring.</p>
+        <p class="lead">Run unlimited free audits with shareable scorecards, SVG badges, and 3 fix previews per domain each month. After checkout, open <a href="/purchases">your purchases</a> in the same browser for downloads and monitoring.</p>
       </div>
     </section>
     <div class="grid-3">
@@ -1279,7 +1337,7 @@ export function renderPricingPage(opts: { appOrigin: string; polarCheckoutUrl: s
         <h2>One-Time Domain Fix-Pack</h2>
         <p class="num" style="font-size:2rem;font-weight:800;margin:.25rem 0">$19 <small style="font-size:1rem">once</small></p>
         <p>Choose one domain and download a PR-ready ZIP. No auto-renewal.</p>
-        <ul><li>Verified llms.txt</li><li>robots.txt AI policy</li><li>MCP server card and manifest</li><li>JSON-LD patch</li></ul>
+        <ul><li>Verified <code>llms.txt</code></li><li><code>robots.txt</code> AI crawler policy</li><li>MCP server card and manifest</li><li>JSON-LD patch</li></ul>
         ${offer("fix-pack", "pricing-pack")}
       </section>
       <section class="card" id="agency">
@@ -1289,9 +1347,9 @@ export function renderPricingPage(opts: { appOrigin: string; polarCheckoutUrl: s
         ${offer("agency", "pricing-agency")}
       </section>
       <section class="card" id="upgrade-pro" aria-labelledby="tier-pro">
-        <h2 id="tier-pro">AgentReady Pro · Unlimited audits &amp; CI</h2>
+        <h2 id="tier-pro">AgentReady Pro · Hosted MCP &amp; CI</h2>
         <p class="num" style="font-size:2rem;font-weight:800;margin:.25rem 0">$99<span style="font-size:1rem;font-weight:500;color:var(--ink-3)"> / month</span></p>
-        <p style="color:var(--ink-2)">For B2B SaaS teams shipping verified <code>/llms.txt</code> and hosted MCP endpoints in production.</p>
+        <p style="color:var(--ink-2)">For B2B SaaS teams keeping verified <code>/llms.txt</code> and hosted MCP endpoints live after every deploy.</p>
         <ul>
           <li><code>AGRD</code> license key activating instant Pro entitlements</li>
           <li>500 monthly verified <code>llms.txt</code> and MCP updates</li>
@@ -1299,7 +1357,7 @@ export function renderPricingPage(opts: { appOrigin: string; polarCheckoutUrl: s
           <li>CI/CD REST API &amp; remote MCP tool access for deploy-time regression gates</li>
         </ul>
         <div class="pro-actions">
-          <div class="upgrade-choice"><a class="btn btn-sec" href="${escapeHtml(opts.polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="pricing_pro">Subscribe via Polar — $99/mo ${ICONS.arrowRight}</a>${feedback}</div>
+          <div class="upgrade-choice"><a class="btn btn-sig" href="${escapeHtml(opts.polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="pricing_pro">Subscribe via Polar — $99/mo ${ICONS.arrowRight}</a>${feedback}</div>
           <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="pro">Request Wise B2B invoice (USD/EUR/GBP/CAD)</button>
         </div>
       </section>
@@ -1324,7 +1382,7 @@ export function renderDocsPage(opts: { appOrigin: string; polarCheckoutUrl: stri
       <p class="lead">Automate Agent-Readiness verification from CI pipelines, Claude Desktop, Cursor, or any Model Context Protocol client supporting Streamable HTTP.</p>
 
       <h2 style="margin-top:1.5rem">1. Connect to the Global AgentReady MCP Server</h2>
-      <p>Point any Streamable HTTP MCP client at <code>${escapeHtml(opts.appOrigin)}/mcp</code> to invoke <code>audit_domain_agent_readiness</code> and <code>compile_verified_llms_txt</code> directly inside your coding agent:</p>
+      <p>Point any Streamable HTTP MCP client at <code>${escapeHtml(opts.appOrigin)}/mcp</code> to invoke <code>audit_domain_agent_readiness</code> and <code>compile_verified_llms_txt</code> inside your coding agent:</p>
       <pre>{
   "mcpServers": {
     "agentready": {
@@ -1335,16 +1393,16 @@ export function renderDocsPage(opts: { appOrigin: string; polarCheckoutUrl: stri
 }</pre>
 
       <h2 style="margin-top:1.5rem">2. Per-Domain Hosted MCP Bridge (<code>POST /mcp/:domain</code>)</h2>
-      <p>Every compiled domain receives an isolated hosted MCP server at <code>${escapeHtml(opts.appOrigin)}/mcp/&lt;domain&gt;</code> exposing <code>get_domain_overview</code> and <code>search_domain_knowledge</code> over JSON-RPC 2.0 Streamable HTTP.</p>
+      <p>Every generated domain receives an isolated hosted MCP server at <code>${escapeHtml(opts.appOrigin)}/mcp/&lt;domain&gt;</code> exposing <code>get_domain_overview</code> and <code>search_domain_knowledge</code> over JSON-RPC 2.0 Streamable HTTP.</p>
       <pre>curl -sS -X POST ${escapeHtml(opts.appOrigin)}/mcp/cloudflare.com \\
   -H "Content-Type: application/json" \\
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'</pre>
 
-      <h2 style="margin-top:1.5rem">3. REST Audit &amp; Compiler Endpoints</h2>
+      <h2 style="margin-top:1.5rem">3. REST Audit &amp; Remediation Endpoints</h2>
       <ul>
         <li><code>POST /api/v1/audit</code> — Body: <code>{"domain": "example.com"}</code>. Executes SSRF-safe 6s concurrent probes and returns the full 25-rule <code>AuditReport</code> JSON.</li>
-        <li><code>POST /api/v1/billing/activate-license</code> — Send <code>{"licenseKey":"AGRD-..."}</code> to validate your Polar key. Pro access lasts up to 30 days or until the key expires, whichever comes first. Reactivate to renew access.</li>
-        <li><code>POST /api/v1/compile</code> — Body: <code>{"domain": "example.com"}</code> (optional header <code>X-AgentReady-License: AGRD-...</code>). Synthesizes <code>/llms.txt</code> and <code>/.well-known/mcp.json</code>, dry-runs the 25-rule verifier, and returns the Before &rarr; After diff.</li>
+        <li><code>POST /api/v1/billing/activate-license</code> — Send <code>{"licenseKey":"AGRD-..."}</code> to validate your Polar key. Pro access lasts up to 30 days or until the key expires, whichever comes first.</li>
+        <li><code>POST /api/v1/compile</code> — Body: <code>{"domain": "example.com"}</code> (optional header <code>X-AgentReady-License: AGRD-...</code>). Generates <code>/llms.txt</code> and <code>/.well-known/mcp.json</code>, dry-runs the 25-rule verifier, and returns the Before &rarr; After diff.</li>
         <li><code>GET /badge/:domain.svg</code> — Edge-cached dynamic SVG badge for GitHub READMEs and documentation footers.</li>
       </ul>
     </section>
@@ -1377,7 +1435,7 @@ export function renderLegalPage(opts: {
         <ul>
           <li><strong>Public Domain Metadata:</strong> Public HTTP responses from <code>/</code>, <code>/robots.txt</code>, <code>/sitemap.xml</code>, <code>/llms.txt</code>, <code>/.well-known/mcp.json</code>, and <code>/openapi.json</code> capped at 250 KB per document.</li>
           <li><strong>Billing &amp; Entitlements:</strong> Polar.sh processes Fix-Pack, Agency and Pro payments. Your browser stores a purchase cookie for up to one year. We use its hash to link downloads and monitored domains to your purchase. We store customer email, subscription status, and cryptographic SHA-256 hashes of <code>AGRD</code> license keys to enforce Pro quotas.</li>
-          <li><strong>Operational Telemetry:</strong> First-party operational metrics sent to <code>ops.pistacks.com</code> measure verifier latency, rule failure rates, and compiler reliability without third-party ad trackers.</li>
+          <li><strong>Operational Telemetry:</strong> First-party operational metrics sent to <code>ops.pistacks.com</code> measure verifier latency, rule failure rates, and reliability without third-party ad trackers.</li>
         </ul>
       </article>`
     : `<article class="card">
@@ -1387,7 +1445,7 @@ export function renderLegalPage(opts: {
         <ul>
           <li>AgentReady probes only public HTTP/HTTPS domains on standard ports using <code>User-Agent: AgentReadyVerifier/1.0</code>. Internal IPs, loopback ranges, and private networks are strictly blocked.</li>
           <li>The $19 Fix-Pack covers one domain with no renewal. Agency monitoring costs $29 per month for up to 25 domains. Keep your checkout browser cookie to access these purchases.</li>
-          <li>AgentReady Pro ($99/mo) subscriptions are billed monthly through Polar.sh and activate 500 monthly compilations and hosted MCP bridge capacity for licensed domains.</li>
+          <li>AgentReady Pro ($99/mo) subscriptions are billed monthly through Polar.sh and activate 500 monthly updates and hosted MCP bridge capacity for licensed domains.</li>
           <li>You retain full ownership of your domain content and may self-host any generated <code>/llms.txt</code> and <code>/.well-known/mcp.json</code> files without restriction.</li>
         </ul>
       </article>`;
@@ -1396,7 +1454,7 @@ export function renderLegalPage(opts: {
     title,
     description: isPrivacy
       ? "Privacy policy covering public domain verification, Polar.sh billing metadata, and first-party telemetry for AgentReady."
-      : "Terms of service for AgentReady public domain audits, llms.txt compilation, and AgentReady Pro subscriptions.",
+      : "Terms of service for AgentReady public domain audits, llms.txt generation, and AgentReady Pro subscriptions.",
     canonicalUrl: `${opts.appOrigin}${path}`,
     currentPath: path,
     polarCheckoutUrl: opts.polarCheckoutUrl,
@@ -1505,7 +1563,7 @@ export function renderComparisonPage({ a, b, appOrigin, polarCheckoutUrl }: Page
 export function renderAgencyPage({ appOrigin, polarCheckoutUrl }: PageOptions): string {
   return renderLayout({
     title: "Bulk agent-readiness audits for DevRel and AI-SEO agencies — AgentReady",
-    description: "Audit 20–200 client domains with REST or MCP, compile llms.txt and connect a hosted MCP bridge for each client.",
+    description: "Audit 20–200 client domains with REST or MCP, generate llms.txt and connect a hosted MCP bridge for each client.",
     canonicalUrl: appOrigin + "/b2b-agency-api",
     currentPath: "/b2b-agency-api",
     polarCheckoutUrl,
