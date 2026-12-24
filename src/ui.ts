@@ -205,7 +205,7 @@ export function renderLayout(opts: LayoutOptions): string {
   const navLink = (href: string, label: string) =>
     `<a href="${href}"${opts.currentPath === href ? ' aria-current="page"' : ""}>${escapeHtml(label)}</a>`;
 
-  return `<!doctype html>
+  const html = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -219,7 +219,7 @@ export function renderLayout(opts: LayoutOptions): string {
   <meta property="og:description" content="${escapeHtml(opts.description)}">
   <meta property="og:url" content="${escapeHtml(opts.canonicalUrl)}">
   <meta property="og:image" content="https://agentready.pistacks.com/logo.png">
-  <style>${COMPACT_CSS}</style>
+  <style>${COMPACT_CSS.replace(/^[ \t]+/gm, "").replace(/\n+/g, "")}</style>
   <script type="application/ld+json">${JSON.stringify(jsonLdObj)}</script>
   <script defer src="https://ops.pistacks.com/beacon.js" data-app="agentready"></script>
 </head>
@@ -310,7 +310,7 @@ export function renderLayout(opts: LayoutOptions): string {
   </dialog>
   <footer class="ftr">
     <div class="wrap ftr-in">
-      <div>AgentReady verifies 25 automated crawler, SSR, llms.txt, JSON-LD, and Streamable HTTP MCP rules for B2B domains.<br>We keep scrubbed run diagnostics for 30 days to improve audit accuracy.</div>
+      <div>AgentReady verifies 25 automated crawler, SSR, llms.txt, JSON-LD, and MCP discovery rules for B2B domains.<br>We keep scrubbed run diagnostics for 30 days to improve audit accuracy.</div>
       <div>
         <a href="/docs">API Specs</a>
         <a href="/docs">Documentation</a>
@@ -566,6 +566,7 @@ export function renderLayout(opts: LayoutOptions): string {
   </script>
 </body>
 </html>`;
+  return html.replace(/<script>([\s\S]*?)<\/script>/g, (_, js: string) => `<script>${js.replace(/^[ \t]+/gm, "").replace(/\n{2,}/g, "\n")}</script>`);
 }
 
 function renderStatusBadge(status: RuleResult["status"]): string {
@@ -678,7 +679,7 @@ function renderProPanel(domain: string, checkout: string): string {
     <p>Track daily score changes across client sites in <a href="/purchases">your purchases</a>.</p>
     ${offer("agency", "audit-agency")}
     <h3 style="margin-top:1.5rem">Keep <span data-domain>${escapeHtml(domain)}</span> agent-ready after every deploy · $99/mo</h3>
-    <p>Upgrade to AgentReady Pro to run up to 500 monthly self-verified compilations, receive weekly drift alerts across all 25 rules, and keep your hosted Streamable HTTP MCP bridge live for Claude, Cursor, and ChatGPT:<br>
+    <p>Upgrade to AgentReady Pro to run up to 500 monthly self-verified compilations, receive weekly drift alerts across all 25 rules, and keep your hosted MCP bridge live for Claude, Cursor, and ChatGPT:<br>
       <code data-bridge>https://agentready.pistacks.com/mcp/${escapeHtml(domain)}</code></p>
     <ul>
       <li>Weekly drift alerts across all 25 rules catch robots.txt changes and client-side rendering regressions before AI citations drop.</li>
@@ -736,7 +737,7 @@ export function renderHomePage(opts: {
         <p style="margin:.65rem 0 0">Pick a sample or enter your domain. In about 6 seconds, get a live score out of 100 and a report showing what to fix.</p>
       </div>
       <div class="card">
-        <button type="button" class="btn btn-sec" style="margin-bottom:.85rem" data-sample-domain="stripe.com">${ICONS.search} Audit stripe.com (Live Sample)</button>
+        <button type="button" class="btn btn-sec" style="margin-bottom:.85rem" data-sample-domain="stripe.com">${ICONS.search} Try sample audit: stripe.com</button>
         <form id="workbench-form" class="audit-form" action="/api/v1/audit" method="post">
           <label for="domain-input" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)">Public domain to audit</label>
           <input id="domain-input" name="domain" type="text" inputmode="url" autocomplete="url" required placeholder="Enter a public domain (e.g. stripe.com or docs.yourcompany.com)">
@@ -822,7 +823,7 @@ export function renderHomePage(opts: {
     <section class="card" aria-labelledby="pro-cta-heading">
       <div class="score-hero">
         <div style="max-width:66ch">
-          <h2 id="pro-cta-heading">Deploy continuous llms.txt &amp; Streamable HTTP MCP hosting with AgentReady Pro ($99/mo)</h2>
+          <h2 id="pro-cta-heading">Deploy continuous llms.txt &amp; hosted MCP endpoints with AgentReady Pro ($99/mo)</h2>
           <p style="margin:0;color:var(--ink-2)">Free domains include instant 25-rule scorecards, README SVG badges, and up to 3 monthly AI compiler dry-runs. Upgrade to AgentReady Pro ($99/mo) with an <code>AGRD</code> license key for 500 monthly updates, weekly regression alerts, production hosted <code>POST /mcp/:domain</code> bridges, and drift monitoring.</p>
         </div>
         <div class="pro-actions" style="margin-top:0">
@@ -948,7 +949,7 @@ export function renderHomePage(opts: {
   return renderLayout({
     title: diagnostic ? diagnostic.title + " | AgentReady" : "AgentReady — Check If AI Search & Agents Can Read Your Site",
     description: diagnostic?.description ??
-      "Audit any B2B domain across 25 automated AI crawler, SSR, llms.txt, JSON-LD, and MCP rules, and compile a self-verified llms.txt + hosted Streamable HTTP MCP server.",
+      "Audit any B2B domain across 25 automated AI crawler, SSR, llms.txt, JSON-LD, and MCP rules, and compile a self-verified llms.txt + hosted MCP endpoint.",
     canonicalUrl: opts.appOrigin + (diagnostic?.path ?? "/"),
     currentPath: diagnostic?.path ?? "/",
     polarCheckoutUrl: opts.polarCheckoutUrl,
@@ -1203,14 +1204,14 @@ export function renderLeaderboardPage(opts: {
             </tr>`,
           )
           .join("")
-      : `<tr><th scope="row" colspan="9">No audited domains recorded yet. Run a live domain audit on the workbench to add the first entry.</th></tr>`;
+      : `<tr><th scope="row" colspan="9">No audited domains recorded yet. Run a live domain audit on the home page to add the first entry.</th></tr>`;
 
   const bodyHtml = `
     <section class="card">
       <div class="score-hero" style="margin-bottom:1.25rem">
         <div>
           <h1>Public B2B Agent-Readiness Benchmark</h1>
-          <p class="lead">Live 100-point verification rankings measuring how cleanly public SaaS and developer platforms expose server-rendered content, <code>/llms.txt</code> indexes, and Streamable HTTP Model Context Protocol servers.</p>
+          <p class="lead">Live 100-point verification rankings measuring how cleanly public SaaS and developer platforms expose server-rendered content, <code>/llms.txt</code> indexes, and hosted Model Context Protocol servers.</p>
         </div>
         <a class="btn btn-ink" href="/">${ICONS.search}<span>Audit Another Domain</span></a>
       </div>
@@ -1290,11 +1291,11 @@ export function renderPricingPage(opts: { appOrigin: string; polarCheckoutUrl: s
       <section class="card" id="upgrade-pro" aria-labelledby="tier-pro">
         <h2 id="tier-pro">AgentReady Pro · Unlimited audits &amp; CI</h2>
         <p class="num" style="font-size:2rem;font-weight:800;margin:.25rem 0">$99<span style="font-size:1rem;font-weight:500;color:var(--ink-3)"> / month</span></p>
-        <p style="color:var(--ink-2)">For B2B SaaS teams shipping verified <code>/llms.txt</code> and hosted Streamable HTTP MCP endpoints in production.</p>
+        <p style="color:var(--ink-2)">For B2B SaaS teams shipping verified <code>/llms.txt</code> and hosted MCP endpoints in production.</p>
         <ul>
           <li><code>AGRD</code> license key activating instant Pro entitlements</li>
-          <li>500 monthly Workers AI <code>llms.txt</code> + MCP recompilations &amp; 2M token budget</li>
-          <li>Production hosted <code>POST /mcp/:domain</code> Streamable HTTP MCP bridge</li>
+          <li>500 monthly verified <code>llms.txt</code> and MCP updates</li>
+          <li>Production hosted <code>/mcp/:domain</code> MCP endpoint</li>
           <li>CI/CD REST API &amp; remote MCP tool access for deploy-time regression gates</li>
         </ul>
         <div class="pro-actions">

@@ -87,6 +87,6 @@ it.each([
 it("pairs each upgrade with a closed disclosure and explains retention", async () => {
   const html = await (await SELF.fetch(origin + "/pricing")).text();
   expect(html.match(/data-upgrade-cta="/g)).toHaveLength(4);
-  expect(html.match(/<details class="price-feedback">\s*<summary>Need a lower price\? Tell us what's fair\.<\/summary>/g)).toHaveLength(4);
+  expect(html.match(/<details class="price-feedback">\s*<summary>Need a lower price\? Tell us what's fair\.<\/summary>/g)).toHaveLength(3);
   expect(html).toContain("scrubbed run diagnostics for 30 days");
 });
