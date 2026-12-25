@@ -173,6 +173,7 @@ async function invokeWorker(
   const ctx = createExecutionContext();
   const testEnv = {
     ...env,
+    OPS_EVAL_INGEST_TOKEN: "test-hash-key",
     // Exercise the deterministic compiler fallback without calling remote Workers AI.
     AI: { async run() { return { response: "" }; } } as unknown as Env["AI"],
     ...(options?.polarSecret ? { POLAR_WEBHOOK_SECRET: options.polarSecret } : {}),
@@ -746,7 +747,7 @@ describe("3. AI llms.txt + Hosted MCP Compiler, Self-Verifier & Quotas", () => {
     const body = (await cappedRes.json()) as { ok: boolean; code: string; upgradeUrl: string };
     expect(body.ok).toBe(false);
     expect(body.code).toBe("QUOTA_EXCEEDED");
-    expect(body.upgradeUrl).toBe("https://agentready.pistacks.com/checkout/pro");
+    expect(body.upgradeUrl).toBe("https://agentready.pistacks.com/checkout/fix-pack");
   });
 
   it.each(["agentready.pistacks.com", "agentready.preps.in"])("%s rejects SSRF inputs on POST /api/v1/audit and POST /api/v1/compile with HTTP 400", async (host) => {
@@ -1257,7 +1258,7 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     }
   });
 
-  it("omits Polar checkout URL in MCP responses when POLAR_CHECKOUT_URL is not configured", async () => {
+  it("omits Pro checkout URL in MCP responses when POLAR_CHECKOUT_URL is not configured", async () => {
     const noPolarEnv = { ...env, POLAR_CHECKOUT_URL: "" as Env["POLAR_CHECKOUT_URL"] };
     const ctx = createExecutionContext();
     const listRes = await handleWorkerRequest(
@@ -1292,8 +1293,8 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     await waitOnExecutionContext(ctx);
     const errBody = await errRes.json<{ error: { code: number; data: { upgrade: object } } }>();
     expect(errBody.error.code).toBe(-32602);
-    expect(errBody.error.data).not.toHaveProperty("polarCheckoutUrl");
-    expect(errBody.error.data.upgrade).not.toHaveProperty("polarCheckoutUrl");
+    expect(errBody.error.data).toHaveProperty("polarCheckoutUrl", env.APP_ORIGIN + "/checkout/fix-pack");
+    expect(errBody.error.data.upgrade).toHaveProperty("polarCheckoutUrl", env.APP_ORIGIN + "/checkout/fix-pack");
 
     const ctx2 = createExecutionContext();
     const okRes = await handleWorkerRequest(
@@ -1398,7 +1399,7 @@ describe("5. Global POST /mcp & Per-Domain POST /mcp/:domain Streamable HTTP Ser
     expect(bridgeBody.error.data.code).toBe("audit_blocked");
     expect(bridgeBody.error.data.repairHint).toContain("arguments.domain");
     expect(bridgeBody.error.data.minimalValidExample).toEqual({ domain: "example.com" });
-    expect(bridgeBody.error.data.polarCheckoutUrl).toBe("https://agentready.pistacks.com/checkout/pro");
+    expect(bridgeBody.error.data.polarCheckoutUrl).toBe("https://agentready.pistacks.com/checkout/fix-pack");
     expect(bridgeBody.error.data.wiseB2bUrl).toBe("https://agentready.pistacks.com/b2b-agency-api");
     expect(bridgeBody.error.data.wiseB2bInvoiceUrl).toBe("https://agentready.pistacks.com/api/v1/lead");
 
@@ -1655,7 +1656,8 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
   });
 
   const navigation = {
-    "sec-fetch-mode": "navigate", "sec-fetch-dest": "document", "sec-fetch-user": "?1",
+    "CF-Connecting-IP": "198.51.100.7",
+    "sec-fetch-site": "same-origin", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document", "sec-fetch-user": "?1",
     "user-agent": "Mozilla/5.0", accept: "text/html",
   };
 
@@ -1665,6 +1667,8 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
       {}, { headers: { "user-agent": "MCPClient/1.0" } },
       { method: "HEAD", headers: navigation },
       ...[
+        { "sec-fetch-site": "none" }, { "sec-fetch-site": "" }, { "sec-fetch-site": "same-site" },
+        { "sec-fetch-site": "cross-site" }, { "user-agent": "Mozilla/5.0 Playwright" },
         { purpose: "prefetch" }, { "sec-purpose": "prefetch;prerender" },
         { "user-agent": "Googlebot" }, { "user-agent": "HeadlessChrome" },
         { "user-agent": "" }, { "user-agent": "MCPClient/1.0" },
@@ -1676,6 +1680,23 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
       expect(res.status).toBe(307);
       expect(res.headers.has("set-cookie")).toBe(false);
     }
+    expect(externalFetcher).not.toHaveBeenCalled();
+  });
+
+  it("redirects without tracking or deduplicating when no checkout actor is available", async () => {
+    const externalFetcher = vi.fn(async () => new Response(null, { status: 202 }));
+    for (const ip of ["", "2a06:98c0:3600::103"]) {
+      const headers = { ...navigation, "CF-Connecting-IP": ip };
+      const response = await invokeWorker(new Request(origin + "/checkout/pro", { headers }), { externalFetcher });
+      expect(response.status).toBe(307);
+      expect(response.headers.has("set-cookie")).toBe(false);
+    }
+    const ctx = createExecutionContext();
+    const response = await handleWorkerRequest(new Request(origin + "/checkout/pro", { headers: navigation }),
+      { ...env, OPS_EVAL_INGEST_TOKEN: undefined }, ctx, { externalFetcher });
+    await waitOnExecutionContext(ctx);
+    expect(response.status).toBe(307);
+    expect(response.headers.has("set-cookie")).toBe(false);
     expect(externalFetcher).not.toHaveBeenCalled();
   });
 
@@ -1698,6 +1719,8 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     expect(repeat.headers.get("location")).toBe(first.headers.get("location"));
     expect(repeat.headers.has("set-cookie")).toBe(false);
     expect(events).toEqual([expect.objectContaining({ stage: "upgrade_click", route: "/checkout/pro" })]);
+    expect(events[0]).toMatchObject({ ipHash: (await signHmacHex("test-hash-key", "agentready:checkout:198.51.100.7")).slice(0, 16) });
+    expect(JSON.stringify(events)).not.toContain("198.51.100.7");
     await click("/api/checkout/pro", "other=1");
     expect(events).toHaveLength(2);
   });
@@ -2070,7 +2093,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
       serverInfo: { name: string; title: string; version: string; websiteUrl: string };
       mcpEndpoint: string;
       transport: { type: string; endpoint: string };
-      pricing?: { proPlan: string; checkoutUrl: string };
+      pricing?: { pro: { plan: string }; checkoutUrl: string };
       tools: Array<{ name: string }>;
     };
     expect(cardJson.serverInfo.name).toBe("io.github.nsangwan/agentready");
@@ -2080,7 +2103,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
       type: "streamable-http",
       endpoint: "https://agentready.pistacks.com/mcp",
     });
-    expect(cardJson.pricing?.checkoutUrl).toBe("https://agentready.pistacks.com/checkout/pro");
+    expect(cardJson.pricing?.checkoutUrl).toBe("https://agentready.pistacks.com/checkout/fix-pack");
     expect(cardJson.tools.map((t) => t.name)).toEqual([
       "audit_domain_agent_readiness",
       "compile_verified_llms_txt",
@@ -2100,7 +2123,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     );
     await waitOnExecutionContext(noPolarCtx);
     const cardNoPolarJson = (await cardNoPolar.json()) as { pricing?: unknown };
-    expect(cardNoPolarJson.pricing).toBeUndefined();
+    expect(cardNoPolarJson.pricing).toMatchObject({ pro: { checkoutUrl: null }, fixPack: { oneTimeUsd: 19 } });
 
     const mcp = await SELF.fetch("https://agentready.pistacks.com/.well-known/mcp.json");
     expect(mcp.status).toBe(200);
@@ -2311,10 +2334,10 @@ describe("ops ingest payloads", () => {
           error: { code: -32602, data: {
             tool, code: "missing_domain", ok: false, repairHint: expect.stringContaining("arguments.domain"),
             exampleArguments: { domain: "example.com" }, minimalValidExample: { domain: "example.com" },
-            polarCheckoutUrl: "https://agentready.pistacks.com/checkout/pro",
+            polarCheckoutUrl: "https://agentready.pistacks.com/checkout/fix-pack",
             wiseB2bUrl: "https://agentready.pistacks.com/b2b-agency-api",
             wiseB2bInvoiceUrl: "https://agentready.pistacks.com/api/v1/lead",
-            upgrade: { polarCheckoutUrl: "https://agentready.pistacks.com/checkout/pro", wiseB2bUrl: "https://agentready.pistacks.com/b2b-agency-api" },
+            upgrade: { polarCheckoutUrl: "https://agentready.pistacks.com/checkout/fix-pack", wiseB2bUrl: "https://agentready.pistacks.com/b2b-agency-api" },
           } },
         });
         expect(events).toEqual([]);
@@ -2328,7 +2351,7 @@ describe("ops ingest payloads", () => {
         jsonrpc: "2.0", id: 27, method: "tools/call", params: { name, arguments: { domain } },
       });
       expect(await response.json()).toMatchObject({ error: { code: -32602, data: {
-        repairHint: expect.any(String), _meta: { upgrade: { checkoutUrl: env.APP_ORIGIN + (name === "audit_domain_agent_readiness" ? "/checkout/fix-pack" : "/checkout/pro") } },
+        repairHint: expect.any(String), _meta: { upgrade: { checkoutUrl: env.APP_ORIGIN + "/checkout/fix-pack" } },
       } } });
       expect(events).toEqual([]);
     }
@@ -2366,7 +2389,7 @@ describe("ops ingest payloads", () => {
       oneTimeUsd: 19, checkoutUrl: env.APP_ORIGIN + "/checkout/fix-pack", projectedScoreLift: expect.stringContaining("→"),
     } } } });
     for (const result of results.slice(0, 2)) expect(result).toMatchObject({ result: { _meta: { upgrade: {
-      monthlyUsd: 99, freeMonthlyCompiles: 3, polarCheckoutUrl: "https://agentready.pistacks.com/checkout/pro",
+      oneTimeUsd: 19, pro: { monthlyUsd: 99 }, freeMonthlyCompiles: 3, polarCheckoutUrl: "https://agentready.pistacks.com/checkout/fix-pack",
       wiseB2bInvoiceUrl: env.APP_ORIGIN + "/api/v1/lead",
     } } } });
     expect(events).toHaveLength(1);
@@ -2384,12 +2407,24 @@ describe("ops ingest payloads", () => {
     expect(events).toEqual([]);
   });
 
-  it("attributes upgrade clicks to the workbench", async () => {
+  it("ignores client-reported upgrade clicks", async () => {
     const { response, events } = await post("/api/v1/telemetry", { event: "upgrade_click", source: "header" });
     expect(response.status).toBe(202);
-    expect(events).toStrictEqual([
-      ingest({ kind: "funnel", stage: "upgrade_click", route: "/", context: '{"source":"header"}' }),
-    ]);
+    expect(events).toEqual([]);
+  });
+
+  it("allowlists MCP attribution without persisting arbitrary client names", async () => {
+    const call = { jsonrpc: "2.0", id: 2, method: "tools/call",
+      params: { name: "audit_domain_agent_readiness", arguments: { domain: "buyer-tools.io" } } };
+    for (const [input, expected] of [["Claude Desktop", "claude-desktop"], ["private@example.org", "unknown"]]) {
+      const { events } = await post("/mcp", [
+        { jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: input } } }, call,
+      ]);
+      expect(events[0]).toMatchObject({ body: { toolName: call.params.name, clientInfo: { name: expected } } });
+      expect(JSON.stringify(events)).not.toContain(input);
+    }
+    const { events } = await post("/mcp", call, { "User-Agent": "codex-mcp-client/1.0" });
+    expect(events[0]).toMatchObject({ body: { clientInfo: { name: "codex-mcp-client" } } });
   });
 
   it("reports invalid Polar signatures", async () => {

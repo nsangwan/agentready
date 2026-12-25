@@ -216,12 +216,11 @@ export function renderLayout(opts: LayoutOptions): string {
         operatingSystem: "Web, Model Context Protocol (Streamable HTTP)",
         url: "https://agentready.pistacks.com",
         description: opts.description,
-        offers: {
-          "@type": "Offer",
-          price: "99.00",
-          priceCurrency: "USD",
-          url: opts.polarCheckoutUrl,
-        },
+        offers: [
+          { "@type": "Offer", name: "Domain Fix-Pack · One-time", price: "19.00", priceCurrency: "USD", url: "https://agentready.pistacks.com/checkout/fix-pack" },
+          { "@type": "Offer", name: "Agency · Monthly", price: "29.00", priceCurrency: "USD", url: "https://agentready.pistacks.com/checkout/agency" },
+          { "@type": "Offer", name: "Pro · Monthly", price: "99.00", priceCurrency: "USD", url: opts.polarCheckoutUrl },
+        ],
       },
     ],
   };
@@ -335,7 +334,7 @@ export function renderLayout(opts: LayoutOptions): string {
   </dialog>
   <footer class="ftr">
     <div class="wrap ftr-in">
-      <div>AgentReady probes live HTTP headers, crawler directives, SSR markup, <code>/llms.txt</code>, and MCP discovery across 25 rules.<br>Scrubbed probe diagnostics are retained for 30 days. Support: <a href="mailto:hello@pistacks.com">hello@pistacks.com</a></div>
+      <div>AgentReady probes live HTTP headers, crawler directives, SSR markup, <code>/llms.txt</code>, and MCP discovery across 25 rules.<br>We keep scrubbed run diagnostics for 30 days. Support: <a href="mailto:hello@pistacks.com">hello@pistacks.com</a></div>
       <div>
         <a href="/docs">API &amp; MCP Docs</a>
         <a href="/leaderboard">Benchmark</a>
@@ -687,7 +686,7 @@ export const diagnostics = [
 
 function offer(tier: "agency" | "fix-pack", placement: string) {
   const pack = tier === "fix-pack";
-  return `<div class="upgrade-choice"><a class="btn ${pack ? "btn-sig" : "btn-sec"}" href="https://agentready.pistacks.com/checkout/${tier}" data-polar-checkout="1" data-upgrade-tier="${tier}" data-upgrade-cta="${placement}">${pack ? "Get the $19 Fix-Pack · One-time" : "Monitor 25 domains · $29/mo"}</a>${placement === "header" ? "" : feedback}</div>`;
+  return `<div class="upgrade-choice"><a class="btn ${pack ? "btn-sig" : "btn-sec"}" href="https://agentready.pistacks.com/checkout/${tier}" data-polar-checkout="1" data-upgrade-tier="${tier}" data-upgrade-cta="${placement}">${pack ? "Get the $19 Fix-Pack · One-time" : "Monitor 25 domains · $29/mo"}</a>${pack && placement !== "header" ? feedback : ""}</div>`;
 }
 
 function packPanel() {
@@ -710,7 +709,7 @@ function renderProPanel(domain: string, checkout: string): string {
       <li>500 monthly verified <code>/llms.txt</code> and <code>/.well-known/mcp.json</code> updates across your domains.</li>
     </ul>
     <div class="pro-actions">
-      <div class="upgrade-choice"><a class="btn btn-sig" href="${escapeHtml(checkout)}" data-upgrade-cta="post-audit-scorecard" data-polar-checkout="1" data-upgrade-tier="pro">Upgrade to Pro via Polar — $99/mo</a>${feedback}</div>
+      <div class="upgrade-choice"><a class="btn btn-sec" href="${escapeHtml(checkout)}" data-upgrade-cta="post-audit-scorecard" data-polar-checkout="1" data-upgrade-tier="pro">Upgrade to Pro via Polar — $99/mo</a></div>
       <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="pro" data-wise-domain="${escapeHtml(domain)}">Pay by Wise B2B invoice (USD/EUR/GBP/CAD)</button>
     </div>
   </aside>`;
@@ -762,7 +761,7 @@ export function renderHomePage(opts: {
           <p class="radar-lead">${diagnostic?.description ?? "One WAF rule, SPA router fallback, or empty client-rendered shell can wipe your docs out of ChatGPT Search, Claude, and Perplexity overnight. Probe live HTTP responses across 25 rules and generate verified fixes in seconds."}</p>
           <div class="probe-box">
             <button type="button" class="btn btn-sec" style="margin-bottom:.75rem" data-sample-domain="stripe.com">${ICONS.search}<span>Probe live sample: stripe.com</span></button>
-            <form id="workbench-form" class="audit-form" action="/api/v1/audit" method="post">
+            <form id="audit-form" class="audit-form" action="/api/v1/audit" method="post">
               <label for="domain-input" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)">Public domain to audit</label>
               <input id="domain-input" name="domain" type="text" inputmode="url" autocomplete="url" required placeholder="Enter public domain (e.g. stripe.com or docs.acme.io)">
               <button id="audit-submit" type="submit" class="btn btn-ink">${ICONS.search}<span>Run 25-Rule Audit</span></button>
@@ -772,7 +771,7 @@ export function renderHomePage(opts: {
               <span>Live presets:</span>
               ${sampleButtons}
             </div>
-            <div id="workbench-status" aria-live="polite"></div>
+            <div id="audit-status" aria-live="polite"></div>
           </div>
         </div>
         <aside class="specimen num" aria-label="Caught regression specimen trace">
@@ -878,24 +877,20 @@ export function renderHomePage(opts: {
       </div>
     </section>
 
-    <section class="card" aria-labelledby="pro-cta-heading">
-      <div class="score-hero">
-        <div style="max-width:64ch">
-          <h2 id="pro-cta-heading">Ship hosted MCP bridges &amp; weekly regression alerts with Pro ($99/mo)</h2>
-          <p style="margin:0;color:var(--ink-2);font-size:.93rem">Free audits include shareable 25-rule scorecards, dynamic README SVG badges, and 3 monthly fix previews per domain. Upgrade to Pro ($99/mo) for 500 monthly updates, production <code>POST /mcp/:domain</code> endpoints, and deploy-drift alerts—or grab a one-time $19 Fix-Pack ZIP.</p>
-        </div>
-        <div class="pro-actions" style="margin-top:0">
-          <div class="upgrade-choice"><a class="btn btn-sig" href="${escapeHtml(opts.polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="home_card">Activate AgentReady Pro — $99/mo ${ICONS.arrowRight}</a>${feedback}</div>
-          <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="pro">Request Wise B2B invoice</button>
-        </div>
+    <section class="card" aria-labelledby="pack-heading">
+      <h2 id="pack-heading">Get the fixes for one domain</h2>
+      <p>Download a ZIP with verified <code>llms.txt</code>, crawler rules, an MCP server card and a JSON-LD patch. Pay once with no renewal.</p>
+      <div class="pro-actions">
+        ${offer("fix-pack", "home_card")}
+        <a class="btn btn-sec" href="/pricing">Compare Agency ($29/mo) and Pro ($99/mo)</a>
       </div>
     </section>
 
     <script>
       (function() {
-        var form = document.getElementById("workbench-form");
+        var form = document.getElementById("audit-form");
         var input = document.getElementById("domain-input");
-        var statusEl = document.getElementById("workbench-status");
+        var statusEl = document.getElementById("audit-status");
         var mount = document.getElementById("live-result-mount");
         var auditBtn = document.getElementById("audit-submit");
         var compileBtn = document.getElementById("compile-submit");
@@ -968,7 +963,7 @@ export function renderHomePage(opts: {
             var wiseTrigger = panel.querySelector("[data-wise-domain]");
             if (wiseTrigger) wiseTrigger.setAttribute("data-wise-domain", rep.domain);
             var upCta = panel.querySelector("[data-upgrade-tier=pro]");
-            if (upCta) upCta.setAttribute("data-upgrade-cta", bun ? "post-compile-workbench" : "post-audit-workbench");
+            if (upCta) upCta.setAttribute("data-upgrade-cta", bun ? "post-compile-inline" : "post-audit-inline");
             var card = mount.firstElementChild;
             card.insertBefore(panel, card.querySelector("#wb-llms")?.parentElement || null);
             if (mount.getBoundingClientRect().top > window.innerHeight / 2) {
@@ -1357,7 +1352,7 @@ export function renderPricingPage(opts: { appOrigin: string; polarCheckoutUrl: s
           <li>CI/CD REST API &amp; remote MCP tool access for deploy-time regression gates</li>
         </ul>
         <div class="pro-actions">
-          <div class="upgrade-choice"><a class="btn btn-sig" href="${escapeHtml(opts.polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="pricing_pro">Subscribe via Polar — $99/mo ${ICONS.arrowRight}</a>${feedback}</div>
+          <div class="upgrade-choice"><a class="btn btn-sec" href="${escapeHtml(opts.polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="pricing_pro">Subscribe via Polar — $99/mo ${ICONS.arrowRight}</a></div>
           <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="pro">Request Wise B2B invoice (USD/EUR/GBP/CAD)</button>
         </div>
       </section>
@@ -1539,8 +1534,8 @@ export function renderComparisonPage({ a, b, appOrigin, polarCheckoutUrl }: Page
         <h1>${escapeHtml(result)}</h1>
         <div class="scores">${score(a)}${score(b)}</div>
         <div class="samples">
-          <div class="upgrade-choice"><a class="btn btn-sig" href="${escapeHtml(polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="compare-page">${winner ? "Fix the Losing Domain in 60s with AgentReady Pro ($99/mo)" : "Improve Both Domains with AgentReady Pro ($99/mo)"}</a>${feedback}</div>
-          <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="pro">Request Wise B2B invoice</button>
+          ${offer("fix-pack", "compare-page")}
+          <a class="btn btn-sec" href="/pricing">Compare Agency ($29/mo) and Pro ($99/mo)</a>
           <button class="btn btn-sec" data-copy-target="share-url">Copy share URL</button>
           <button class="btn btn-sec" data-copy-target="share-badge">Copy Markdown badge</button>
         </div>
@@ -1596,7 +1591,7 @@ export function renderAgencyPage({ appOrigin, polarCheckoutUrl }: PageOptions): 
         <p>Call <code>compile_verified_llms_txt</code> or <code>POST /api/v1/compile</code> with the same domain. For Pro REST calls, send your key in <code>X-AgentReady-License</code> from your server.</p>
         <p>Host <code>bundle.llmsTxt</code> at the client’s <code>/llms.txt</code>. AgentReady hosts the bridge at <code>/mcp/:domain</code>. Give the client <code>bundle.hostedMcpEndpoint</code> to connect their tools.</p>
         <div class="samples">
-          <div class="upgrade-choice"><a class="btn btn-sig" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="agency-page" href="${escapeHtml(polarCheckoutUrl)}">Get AgentReady Pro · $99/mo</a>${feedback}</div>
+          <div class="upgrade-choice"><a class="btn btn-sec" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="agency-page" href="${escapeHtml(polarCheckoutUrl)}">Get AgentReady Pro · $99/mo</a></div>
           <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="agency">Request Wise B2B invoice</button>
           <a class="btn btn-sec" href="/docs">REST &amp; MCP docs</a>
         </div>

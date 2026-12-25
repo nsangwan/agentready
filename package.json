@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Deterministic 25-rule Agent-Readiness Auditor, Verified llms.txt Compiler & Hosted Streamable HTTP MCP Bridge",
+  "description": "25-rule Agent-Readiness Auditor, Verified llms.txt Compiler & Hosted Streamable HTTP MCP Bridge",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",

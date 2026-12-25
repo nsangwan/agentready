@@ -1930,7 +1930,7 @@ export function evaluateDomainResources(
       pointsEarned: 4,
       maxPoints: 4,
       evidence: `Verified machine-readable specification: ${foundWhich}.`,
-      fix: "No change required; agents can enumerate structured routes deterministically.",
+      fix: "No change required; agents can enumerate structured routes reliably.",
     });
   } else if (parsedRobots.sitemaps.length > 0) {
     rules.push({

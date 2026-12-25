@@ -124,7 +124,7 @@ export function buildKnowledgeCatalog(
   pushEntry(
     `${report.domain} Agent-Readiness Scorecard`,
     `${new URL(hostedMcpEndpoint).origin}/audit/${report.domain}`,
-    `Deterministic 25-rule Agent-Readiness audit verification scorecard for ${report.domain}.`,
+    `25-rule Agent-Readiness audit verification scorecard for ${report.domain}.`,
     "Agent & MCP Endpoints",
   );
 

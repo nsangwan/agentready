@@ -156,7 +156,7 @@ describe("Conversion API: validatePolarCheckoutUrl & /api/v1/config", () => {
 });
 
 describe("Conversion API: POST /api/v1/intent", () => {
-  it("records a single upgrade_click funnel event cleanly with zero double-counting", async () => {
+  it("acknowledges legacy intent without recording a navigation", async () => {
     const { invoke, opsEvents } = createTestHarness();
     const res = await invoke(
       new Request("https://agentready.pistacks.com/api/v1/intent", {
@@ -176,19 +176,8 @@ describe("Conversion API: POST /api/v1/intent", () => {
 
     expect(res.status).toBe(200);
     const body = (await res.json()) as { ok: boolean; action: string; recorded: boolean };
-    expect(body).toEqual({ ok: true, action: "upgrade_click", recorded: true });
-    expect(opsEvents).toHaveLength(1);
-    expect(opsEvents[0]).toMatchObject({
-      app: "agentready",
-      kind: "funnel",
-      stage: "upgrade_click",
-      route: "/api/v1/intent",
-    });
-    expect(JSON.parse(opsEvents[0].context || "{}")).toEqual({
-      tier: "pro",
-      source: "post-audit-scorecard",
-      currency: "EUR",
-    });
+    expect(body).toEqual({ ok: true, action: "upgrade_click", recorded: false });
+    expect(opsEvents).toHaveLength(0);
   });
 
   it("skips telemetry when X-PiStack-Internal: 1 is set", async () => {

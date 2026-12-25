@@ -81,6 +81,19 @@ function packOffer(before?: number, after?: number) {
   };
 }
 
+function upgradeOffer(appOrigin: string, proCheckout: string | null, before?: number, after?: number) {
+  const pack = packOffer(before, after);
+  return {
+    ...pack,
+    polarCheckoutUrl: pack.checkoutUrl,
+    agency: AGENCY,
+    pro: { plan: PRO_PLAN, monthlyUsd: PRO_MONTHLY_USD, checkoutUrl: proCheckout },
+    freeMonthlyCompiles: FREE_MONTHLY_COMPILE_CAP,
+    wiseB2bUrl: appOrigin + "/b2b-agency-api",
+    wiseB2bInvoiceUrl: appOrigin + "/api/v1/lead",
+  };
+}
+
 function listedTools(tools: McpToolDef[], proCheckout: string | null, wiseUrl: string) {
   const pack = packOffer();
   const pricing = [
@@ -107,17 +120,7 @@ function buildMcpErrorDetails(
   const repairHint = 'Set arguments.domain to a public domain such as "example.com" or an HTTP(S) URL on port 80 or 443.';
   const wiseB2bUrl = `${appOrigin}/b2b-agency-api`;
   const wiseB2bInvoiceUrl = `${appOrigin}/api/v1/lead`;
-  const pricingUrl = `${appOrigin}/pricing#upgrade-pro`;
-  const upgrade: Record<string, string> = {
-    plan: PRO_PLAN,
-    pricingUrl,
-    checkoutUrl: appOrigin + "/checkout/pro",
-    wiseB2bUrl,
-    wiseB2bInvoiceUrl,
-  };
-  if (checkoutLink) {
-    upgrade.polarCheckoutUrl = checkoutLink;
-  }
+  const upgrade = upgradeOffer(appOrigin, checkoutLink);
   return {
     ok: false as const,
     code,
@@ -131,12 +134,12 @@ function buildMcpErrorDetails(
       arguments: minimalValidExample,
     },
     docsUrl: `${appOrigin}/docs`,
-    workbenchUrl: appOrigin,
-    ...(checkoutLink ? { polarCheckoutUrl: checkoutLink } : {}),
+    auditUrl: appOrigin,
+    polarCheckoutUrl: upgrade.checkoutUrl,
     wiseB2bUrl,
     wiseB2bInvoiceUrl,
     upgrade,
-    _meta: { upgrade: toolName === "audit_domain_agent_readiness" ? packOffer() : upgrade },
+    _meta: { upgrade },
   };
 }
 
@@ -153,7 +156,9 @@ function formatMcpToolError(
     `${prefix}: ${error}`,
     `Repair hint: ${details.repairHint}`,
     `Example valid params: ${example}.`,
-    `Workbench & docs: ${appOrigin}`,
+    `Audit & docs: ${appOrigin}`,
+    `${details.upgrade.plan}: ${details.upgrade.checkoutUrl}`,
+    `Agency Monitor ($29/mo): ${AGENCY.checkoutUrl}`,
   ];
   if (checkoutLink) {
     parts.push(`AgentReady Pro ($99/mo): ${checkoutLink}`);
@@ -199,10 +204,34 @@ type TelemetryEvent = {
   route: string;
   context: Record<string, string | number>;
 } & (
-  | { kind: "funnel"; stage: "mcp_call" | "sample_run" | "real_run" | "upgrade_click" | "lead_intent" }
+  | { kind: "funnel"; stage: "sample_run" | "real_run" | "lead_intent" }
+  | { kind: "funnel"; stage: "upgrade_click"; ipHash: string }
+  | { kind: "funnel"; stage: "mcp_call"; toolName: string; clientInfo: { name: string } }
   | { kind: "friction"; category: "verifier_fail" | "billing"; rule: string; message: string }
   | { kind: "error"; errorName: string; message: string; stack: string }
 );
+
+async function checkoutIpHash(request: Request, secret?: string) {
+  const ip = request.headers.get("CF-Connecting-IP");
+  if (!secret || !ip || ip === "2a06:98c0:3600::103") return undefined;
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const digest = await crypto.subtle.sign("HMAC", key, encoder.encode("agentready:checkout:" + ip));
+  return Array.from(new Uint8Array(digest, 0, 8), b => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Match pistack-ops hygiene.ts. Never forward arbitrary client metadata or user agents.
+const mcpClients = new Set([
+  "claude", "claude-ai", "claude-desktop", "claude-code", "claude-vscode",
+  "chatgpt", "codex", "codex-mcp-client", "cursor", "vscode", "cline", "windsurf",
+  "gemini-cli", "mcp-inspector", "inspector", "mcp-remote",
+]);
+
+function clientLabel(value: unknown) {
+  if (typeof value !== "string" || value.length > 64) return;
+  const name = value.trim().toLowerCase().replace(/ +/g, "-");
+  return mcpClients.has(name) ? name : undefined;
+}
 
 function safeText(value: string, limit: number): string {
   return value
@@ -213,6 +242,7 @@ function safeText(value: string, limit: number): string {
 }
 
 function emitTelemetry(ctx: ExecutionContext, event: TelemetryEvent, fetcher: typeof fetch): void {
+  if (event.kind === "funnel" && event.stage === "upgrade_click") console.info("upgrade_click", event.route);
   const payload = {
     app: "agentready",
     ...event,
@@ -227,6 +257,10 @@ function emitTelemetry(ctx: ExecutionContext, event: TelemetryEvent, fetcher: ty
       // Ops classifies an absent User-Agent as bot traffic.
       headers: { "Content-Type": "application/json", "User-Agent": "AgentReady/1.0" },
       body: JSON.stringify(payload),
+    }).then(response => {
+      if (event.kind === "funnel" && event.stage === "mcp_call") {
+        console.info("mcp_call", event.toolName, event.clientInfo.name, response.status);
+      }
     }).catch(() => {}),
   );
 }
@@ -347,20 +381,20 @@ function buildOwnLlmsTxt(appOrigin: string, checkoutLink: string | null): string
   return [
     "# AgentReady",
     "",
-    "> Deterministic 25-rule Agent-Readiness verifier, self-verifying llms.txt compiler, and hosted Streamable HTTP Model Context Protocol (MCP) bridge for B2B domains.",
+    "> 25-rule Agent-Readiness verifier, self-verifying llms.txt compiler, and hosted Streamable HTTP Model Context Protocol (MCP) bridge for B2B domains.",
     "",
-    "AgentReady benchmarks public domains on a 100-point deterministic specification covering AI crawler access, server-rendered HTML content density, llmstxt.org syntax, Schema.org JSON-LD entities, and MCP tool discovery.",
+    "AgentReady benchmarks public domains on a 100-point specification covering AI crawler access, server-rendered HTML content density, llmstxt.org syntax, Schema.org JSON-LD entities, and MCP tool discovery.",
     "",
     "## Core Platform & Benchmark",
     "",
     ...diagnostics.map(d => `- [${d.title}](${appOrigin}${d.path}): ${d.description}`),
-    `- [AgentReady Audit Workbench](${appOrigin}/): Run instant 25-rule domain audits and compile self-verified /llms.txt and /.well-known/mcp.json artifacts.`,
+    `- [AgentReady Audit](${appOrigin}/): Run instant 25-rule domain audits and compile self-verified /llms.txt and /.well-known/mcp.json artifacts.`,
     `- [Public B2B Agent-Readiness Benchmark](${appOrigin}/leaderboard): Live leaderboard comparing verified scores across SaaS and infrastructure domains.`,
     `- [Bulk audits for agencies and DevRel](${appOrigin}/b2b-agency-api): REST and MCP workflows for 20–200 domains.`,
     ...comparisons.map(({ label, path }) => `- [${label}](${appOrigin}${path}): Compare all 25 readiness rules.`),
     `- [One-Time Domain Fix-Pack ($19)](${origin}/checkout/fix-pack): PR-ready ZIP for one domain, no renewal.`,
     `- [Agency Monitor ($29/mo)](${origin}/checkout/agency): Daily scores for up to 25 domains.`,
-    `- [AgentReady Pro Pricing](${appOrigin}/pricing): Free unlimited 25-rule domain audits (3 free compilations/month) and $99/mo Pro continuous compilation and hosted MCP tier.`,
+    `- [Compare plans](${appOrigin}/pricing): Free unlimited 25-rule domain audits (3 free compilations/month) plus $19 one-time fixes, $29/mo monitoring and $99/mo hosted MCP.`,
     ...(checkoutLink
       ? [
           `- [Upgrade to AgentReady Pro ($99/mo)](${checkoutLink}): Direct Polar checkout for hosted Streamable HTTP MCP bridges, weekly drift alerts, and 500 monthly compilations.`,
@@ -417,17 +451,13 @@ function buildOwnServerCard(
       llmsTxt: `${appOrigin}/llms.txt`,
       openApi: `${appOrigin}/openapi.json`,
     },
-    ...(checkoutLink
-      ? {
-          pricing: {
-            freeTier: "Unlimited 25-rule domain audits + 3 free compilations/month",
-            fixPack: { oneTimeUsd: FIX_PACK_USD, checkoutUrl: origin + "/checkout/fix-pack" },
-            agency: AGENCY,
-            proPlan: PRO_PLAN,
-            checkoutUrl: checkoutLink,
-          },
-        }
-      : {}),
+    pricing: {
+      freeTier: "Unlimited 25-rule domain audits + 3 free compilations/month",
+      checkoutUrl: packOffer().checkoutUrl,
+      fixPack: packOffer(),
+      agency: AGENCY,
+      pro: { plan: PRO_PLAN, monthlyUsd: PRO_MONTHLY_USD, checkoutUrl: checkoutLink },
+    },
     tools: GLOBAL_MCP_TOOLS,
   };
 }
@@ -471,7 +501,7 @@ function buildOwnOpenApi(appOrigin: string): Record<string, unknown> {
       title: "AgentReady API",
       version: "1.0.0",
       description:
-        "Deterministic 25-rule Agent-Readiness auditor, self-verifying llms.txt compiler, and hosted Streamable HTTP MCP bridge.",
+        "25-rule Agent-Readiness auditor, self-verifying llms.txt compiler, and hosted Streamable HTTP MCP bridge.",
       contact: {
         name: "AgentReady Support",
         email: "hello@pistacks.com",
@@ -483,7 +513,7 @@ function buildOwnOpenApi(appOrigin: string): Record<string, unknown> {
       "/api/v1/audit": {
         post: {
           operationId: "auditDomain",
-          summary: "Execute a 25-rule deterministic Agent-Readiness audit on a public domain",
+          summary: "Execute a 25-rule Agent-Readiness audit on a public domain",
         },
       },
       "/api/v1/compile": {
@@ -708,7 +738,7 @@ async function executeAndPersistAudit(
   const lbStub = env.AGENT_DO.getByName("__leaderboard__");
   await lbStub.upsertLeaderboardEntry(reportToLeaderboardEntry(result.report));
 
-  // Dry run the same deterministic artifacts as the ZIP without consuming AI or quota.
+  // Dry run the same artifacts as the ZIP without consuming AI or quota.
   const preview = await compileAndVerifyBundle({ report: result.report, resources: result.resources, appOrigin: origin, tier: "free" });
   return { ok: true, report: result.report, projectedScore: preview.afterScore };
 }
@@ -904,7 +934,7 @@ async function handleGlobalMcpMessage(
           version: registry.version,
         },
         instructions:
-          "Use audit_domain_agent_readiness to verify any public domain across 25 deterministic rules, and compile_verified_llms_txt to synthesize and self-verify /llms.txt + /.well-known/mcp.json.",
+          "Use audit_domain_agent_readiness to verify any public domain across 25 rules, and compile_verified_llms_txt to synthesize and self-verify /llms.txt + /.well-known/mcp.json.",
       },
     };
   }
@@ -989,6 +1019,7 @@ async function handleGlobalMcpMessage(
         domain: res.report.domain,
         projectedScore: res.projectedScore,
         fixPack: packOffer(res.report.totalScore, res.projectedScore),
+        agency: AGENCY,
         proUpgrade: proUpgrade(res.report.domain, appOrigin, checkoutLink),
         totalScore: res.report.totalScore,
         grade: res.report.grade,
@@ -1059,6 +1090,8 @@ async function handleGlobalMcpMessage(
       const payload = {
         domain: res.bundle.domain,
         tier: res.bundle.tier,
+        fixPack: packOffer(),
+        agency: AGENCY,
         proUpgrade: proUpgrade(res.bundle.domain, appOrigin, checkoutLink),
         beforeScore: res.bundle.beforeScore,
         afterScore: res.bundle.afterScore,
@@ -1289,29 +1322,28 @@ async function routeRequest(
   if (path === "/api/price-feedback") return priceFeedback(request, env.OPS_EVAL_INGEST_TOKEN, env.INTAKE_LIMIT, fetcher);
   const recordRun = runRecorder(request, telemetryAllowed ? env.OPS_EVAL_INGEST_TOKEN : undefined, ctx, fetcher);
 
+  // The transport is stateless. Only reuse initialize metadata inside this HTTP batch.
+  let batchClient: string | undefined;
   function finishMcp(msg: JsonRpcRequest, response: Record<string, unknown>, bridge?: string) {
     const result = response.result as Record<string, unknown> | undefined;
     if (!result || msg.method === "ping") return response;
+    const client = clientLabel((msg.params?.clientInfo as { name?: unknown })?.name);
+    if (msg.method === "initialize") batchClient = client;
     const summary = result.structuredContent as {totalScore?: number; projectedScore?: number};
     const wiseB2bUrl = appOrigin + "/b2b-agency-api";
     if (msg.method === "tools/list" && Array.isArray(result.tools)) {
       result.tools = listedTools(result.tools, checkoutLink, wiseB2bUrl);
     }
-    result._meta = { upgrade: msg.params?.name === "audit_domain_agent_readiness"
-      ? packOffer(summary?.totalScore, summary?.projectedScore) : {
-      plan: PRO_PLAN, monthlyUsd: PRO_MONTHLY_USD, freeMonthlyCompiles: FREE_MONTHLY_COMPILE_CAP,
-      pricingUrl: appOrigin + "/pricing#upgrade-pro",
-      checkoutUrl: polarCheckoutUrl,
-      ...(checkoutLink ? { polarCheckoutUrl: checkoutLink } : {}),
-      wiseB2bUrl, wiseB2bInvoiceUrl: appOrigin + "/api/v1/lead",
-    } };
+    result._meta = { upgrade: upgradeOffer(appOrigin, checkoutLink, summary?.totalScore, summary?.projectedScore) };
     if (result.isError) return response;
     const domain = bridge || (result.structuredContent as { domain?: string })?.domain;
     if (msg.method === "tools/call" && domain && !/(^|\.)(example\.(com|org|net)|pistacks\.com|preps\.in)$/.test(domain)) {
       if (!syntheticInput(msg.params)) {
         recordRun(domain, result.structuredContent as object, String(msg.params?.name), parseMcpToolArguments(msg.params));
       }
-      track({ kind: "funnel", stage: "mcp_call", route: bridge ? "/mcp/:domain" : "/mcp",
+      const agentProduct = request.headers.get("user-agent")?.split("/", 1)[0];
+      const name = client ?? batchClient ?? clientLabel(agentProduct) ?? "unknown";
+      track({ kind: "funnel", stage: "mcp_call", toolName: String(msg.params?.name), clientInfo: { name }, route: bridge ? "/mcp/:domain" : "/mcp",
         context: { scope: bridge ? "domain_bridge" : "global", tool: String(msg.params?.name) } });
     }
     return response;
@@ -1393,7 +1425,8 @@ async function routeRequest(
         name => /prefetch|prerender/i.test(request.headers.get(name) ?? ""),
       );
       // MCP discovery exposes the same link. Only count user-activated document navigations.
-      const navigation = request.headers.get("sec-fetch-user") === "?1" &&
+      const navigation = request.headers.get("sec-fetch-site") === "same-origin" &&
+        request.headers.get("sec-fetch-user") === "?1" &&
         request.headers.get("sec-fetch-mode") === "navigate" &&
         request.headers.get("sec-fetch-dest") === "document";
       const agent = request.headers.get("user-agent")?.trim();
@@ -1407,10 +1440,13 @@ async function routeRequest(
         headers.set("Location", checkout.href);
         headers.append("Set-Cookie", "__Host-ar-orders=" + id + "; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Lax");
       }
-      if (telemetryAllowed && !isHead && !speculative && navigation && !duplicate && agent &&
-          !/bot|spider|crawler|preview|headless|mcpclient|python-requests|wget\//i.test(agent)) {
-        track({ kind: "funnel", stage: "upgrade_click", route: path, context: { tier } });
-        headers.append("Set-Cookie", "__Host-agentready-upgrade=1; Max-Age=30; Path=/; Secure; HttpOnly; SameSite=Lax");
+      if (telemetryAllowed && !isHead && !speculative && navigation && !duplicate && agent && /^Mozilla\/5\.0\b/i.test(agent) &&
+          !/bot|spider|crawl|preview|headless|mcpclient|python|wget|playwright|puppeteer|selenium|webdriver|phantomjs|lighthouse|pagespeed|monitor|scanner|axios|node-fetch|undici|httpclient|httpx|go-http|postman|scrapy|automation/i.test(agent)) {
+        const ipHash = await checkoutIpHash(request, env.OPS_EVAL_INGEST_TOKEN);
+        if (ipHash) {
+          track({ kind: "funnel", stage: "upgrade_click", route: path, ipHash, context: { tier } });
+          headers.append("Set-Cookie", "__Host-agentready-upgrade=1; Max-Age=30; Path=/; Secure; HttpOnly; SameSite=Lax");
+        }
       }
       return new Response(null, { status: 307, headers });
     }
@@ -1658,7 +1694,6 @@ async function routeRequest(
       return await handleIntentRequest(
         request,
         env,
-        track,
         CORS_HEADERS,
       );
     }
@@ -1673,16 +1708,7 @@ async function routeRequest(
     }
 
     if (method === "POST" && path === "/api/v1/telemetry") {
-      let bodyObj: Record<string, unknown> = {};
-      try {
-        bodyObj = (await request.json()) as Record<string, unknown>;
-      } catch {
-        // ignore
-      }
-      if (bodyObj?.event === "upgrade_click") {
-        const source = typeof bodyObj.source === "string" ? safeText(bodyObj.source, 80) : "web";
-        track({ kind: "funnel", stage: "upgrade_click", route: "/", context: { source } });
-      }
+      // Preserve the legacy acknowledgement without accepting client-reported clicks.
       return jsonResponse({ ok: true }, 202);
     }
 
@@ -1812,7 +1838,8 @@ async function routeRequest(
             ok: false,
             code: compiled.code,
             error: compiled.error,
-            upgradeUrl: polarCheckoutUrl,
+            upgradeUrl: packOffer().checkoutUrl,
+            proUpgradeUrl: polarCheckoutUrl,
           },
           compiled.status,
         );
@@ -2057,7 +2084,7 @@ async function routeRequest(
             canonicalUrl: `${appOrigin}/`,
             currentPath: "/audit",
             polarCheckoutUrl,
-            bodyHtml: `<section class="card"><h1>Domain Validation Failed</h1><div class="err-box">${escapeHtml(validated.error)}</div><p style="margin-top:1rem"><a class="btn btn-ink" href="/">Return to Audit Workbench</a></p></section>`,
+            bodyHtml: `<section class="card"><h1>Domain Validation Failed</h1><div class="err-box">${escapeHtml(validated.error)}</div><p style="margin-top:1rem"><a class="btn btn-ink" href="/">Return to Audit</a></p></section>`,
           }),
           400,
         );

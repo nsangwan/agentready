@@ -80,7 +80,7 @@ export function getPublicConfig(env: ConversionEnv) {
 export type ConversionTelemetryEvent =
   | {
       kind: "funnel";
-      stage: "upgrade_click" | "lead_intent";
+      stage: "lead_intent";
       route: string;
       context: Record<string, string | number>;
     }
@@ -219,7 +219,6 @@ export function handleConfigRequest(
 export async function handleIntentRequest(
   request: Request,
   env: ConversionEnv,
-  emit: ConversionTelemetryEmitter,
   corsHeaders?: Record<string, string>,
 ): Promise<Response> {
   if (request.method !== "POST") {
@@ -291,7 +290,6 @@ export async function handleIntentRequest(
     );
   }
 
-  let tier: string | undefined;
   if (parsed.tier !== undefined) {
     if (typeof parsed.tier !== "string") {
       return conversionJson(
@@ -308,10 +306,8 @@ export async function handleIntentRequest(
         corsHeaders,
       );
     }
-    tier = trimmed;
   }
 
-  let source: string | undefined;
   if (parsed.source !== undefined) {
     if (typeof parsed.source !== "string") {
       return conversionJson(
@@ -328,10 +324,8 @@ export async function handleIntentRequest(
         corsHeaders,
       );
     }
-    source = trimmed;
   }
 
-  let currency: BillingCurrency | undefined;
   if (parsed.currency !== undefined) {
     const parsedCurrency = parseCurrency(parsed.currency);
     if (!parsedCurrency) {
@@ -344,29 +338,14 @@ export async function handleIntentRequest(
         corsHeaders,
       );
     }
-    currency = parsedCurrency;
   }
 
-  const internal = request.headers.get("X-PiStack-Internal") === "1";
-  if (!internal) {
-    const context: Record<string, string | number> = {};
-    if (tier) context.tier = tier;
-    if (source) context.source = source;
-    if (currency) context.currency = currency;
-    if (Object.keys(context).length === 0) context.source = "upgrade_click";
-    emit({
-      kind: "funnel",
-      stage: "upgrade_click",
-      route: "/api/v1/intent",
-      context,
-    });
-  }
-
+  // Legacy callers still receive validation, but only checkout navigations count.
   return conversionJson(
     {
       ok: true,
       action: "upgrade_click",
-      recorded: !internal,
+      recorded: false,
     },
     200,
     corsHeaders,
