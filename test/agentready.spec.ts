@@ -54,12 +54,14 @@ describe("Domain migration", () => {
   });
 });
 
+const bannedMcpCopy = /workbench|deterministic|non-summing|evidence graph|discrepancy sheet|co-pilot/i;
+
 function expectToolMetadata(tools: McpToolDef[], openWorldHint: boolean) {
   for (const tool of tools) {
     const readOnly = tool.name !== "compile_verified_llms_txt";
     for (const detail of [
       "Free unlimited audits", "3 compilations (12,000 tokens) per domain per month",
-      "One-Time Domain Fix-Pack ($19) for one domain ZIP at https://agentready.pistacks.com/checkout/fix-pack",
+      "$19 One-Time Fix-Pack for one domain ZIP at https://agentready.pistacks.com/checkout/fix-pack",
       "Agency Monitor ($29/mo) checks up to 25 domains daily at https://agentready.pistacks.com/checkout/agency",
       "https://agentready.pistacks.com/purchases in the same browser",
       "AgentReady Pro ($99/mo)", "500 compilations (2,000,000 tokens) per domain per month",
@@ -68,6 +70,8 @@ function expectToolMetadata(tools: McpToolDef[], openWorldHint: boolean) {
     ]) {
       expect(tool.description, tool.name).toContain(detail);
     }
+    expect(tool.description).toMatch(/^\$19 One-Time Fix-Pack[\s\S]+\$29\/mo[\s\S]+\$99\/mo/);
+    expect(tool.description).not.toMatch(bannedMcpCopy);
     expect(tool.description).not.toContain("buy.polar.sh");
     expect(tool.title).toMatch(/\S/);
     expect(tool.annotations).toEqual({
@@ -2315,8 +2319,46 @@ describe("ops ingest payloads", () => {
     ]);
   });
 
+  function mcpEvent(toolName: string, name = "unknown") {
+    return expect.objectContaining({ body: expect.objectContaining({ stage: "mcp_call", toolName, clientInfo: { name } }) });
+  }
+
+  it.each(["/mcp", "/mcp/hosted-tools.io"])("attributes discovery once per request at %s", async route => {
+    const methods = ["initialize", "tools/list", "resources/list", "prompts/list", "ping"];
+    const batch = methods.map((method, id) => ({ jsonrpc: "2.0", id, method,
+      params: id ? {} : { clientInfo: { name: "codex-mcp-client" } } }));
+    const { events, response } = await post(route, [...batch, { jsonrpc: "2.0", method: "ping" }]);
+    expect(events).toEqual(methods.map(method => mcpEvent(method, "codex-mcp-client")));
+    expect(await response.text()).not.toMatch(bannedMcpCopy);
+  });
+
+  it.each([
+    ["/mcp/127.0.0.1", "get_domain_overview", {}],
+    ["/mcp/hosted-tools.io", "list_openapi_operations", { method: 2 }],
+    ["/mcp", "compile_verified_llms_txt", { licenseKey: 42 }],
+    ["/mcp", "audit_domain_agent_readiness", blocked],
+    ["/mcp", "audit_domain_agent_readiness", {}],
+  ] as const)("keeps offers and safe attribution for %s %s failures", async (route, name, args) => {
+    const { events, response } = await post(route, { jsonrpc: "2.0", id: 7, method: "tools/call",
+      params: { name, arguments: args, clientInfo: { name: "private@example.org" } } }, { "User-Agent": "codex/1" });
+    expect(events).toEqual([mcpEvent(name)]);
+    expect(JSON.stringify(events)).not.toContain("private");
+    type Details = { repairHint: string; _meta: { upgrade: object } };
+    const body = await response.json<
+      { error: { data: Details; message: string } } |
+      { result: { structuredContent: Details; content: { text: string }[] } }
+    >();
+    const data = "error" in body ? body.error.data : body.result.structuredContent;
+    const message = "error" in body ? body.error.message : body.result.content[0].text;
+    for (const text of [data.repairHint, message]) {
+      expect(text).toMatch(/^\$19 One-Time Fix-Pack.*\$29\/mo Agency.*\$99\/mo Pro.*Wise B2B invoice https:\/\/agentready.pistacks.com\/b2b-agency-api/);
+    }
+    expect(data._meta.upgrade).toMatchObject({ plan: "$19 One-Time Fix-Pack", agency: { monthlyUsd: 29 }, pro: { monthlyUsd: 99 } });
+    expect(JSON.stringify(body)).not.toMatch(bannedMcpCopy);
+  });
+
   it.each(["audit_domain_agent_readiness", "compile_verified_llms_txt"])(
-    "returns repair data without telemetry for missing %s inputs", async (tool) => {
+    "returns repair data with attribution for missing %s inputs", async (tool) => {
       for (const args of [
         undefined, null, {}, [], { domain: 123 }, { domain: "  " }, { domain: "“ ”." },
         { unsupported: "private.example" }, "{}", '{"__proto__":{"domain":"evil.com"},"constructor":{"url":"evil.com"},"prototype":{"href":"evil.com"}}',
@@ -2340,12 +2382,12 @@ describe("ops ingest payloads", () => {
             upgrade: { polarCheckoutUrl: "https://agentready.pistacks.com/checkout/fix-pack", wiseB2bUrl: "https://agentready.pistacks.com/b2b-agency-api" },
           } },
         });
-        expect(events).toEqual([]);
+        expect(events).toEqual([mcpEvent(tool)]);
       }
     },
   );
 
-  it.each(["audit_domain_agent_readiness", "compile_verified_llms_txt"])("rejects malformed %s arguments before telemetry", async name => {
+  it.each(["audit_domain_agent_readiness", "compile_verified_llms_txt"])("rejects malformed %s arguments with attribution", async name => {
     for (const domain of ["bad domain", "foo", "https://", "invalid_label.com", "x".repeat(513)]) {
       const { response, events } = await post("/mcp", {
         jsonrpc: "2.0", id: 27, method: "tools/call", params: { name, arguments: { domain } },
@@ -2353,7 +2395,7 @@ describe("ops ingest payloads", () => {
       expect(await response.json()).toMatchObject({ error: { code: -32602, data: {
         repairHint: expect.any(String), _meta: { upgrade: { checkoutUrl: env.APP_ORIGIN + "/checkout/fix-pack" } },
       } } });
-      expect(events).toEqual([]);
+      expect(events).toEqual([mcpEvent(name)]);
     }
   });
 
@@ -2362,21 +2404,21 @@ describe("ops ingest payloads", () => {
       const { events } = await post("/mcp", {
         jsonrpc: "2.0", id: 29, method: "tools/call", params: { name, arguments: { href: "sensitive_label.com" } },
       });
-      expect(events).toEqual([]);
+      expect(events).toEqual(name === "sensitive-tool" ? [] : [mcpEvent(name)]);
       expect(JSON.stringify(events)).not.toContain("sensitive");
     }
   });
 
-  it("ignores blocked MCP calls", async () => {
+  it("attributes blocked MCP calls", async () => {
     const tool = "audit_domain_agent_readiness";
     const { response, events } = await post("/mcp", {
       jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: blocked },
     });
     expect(response.status).toBe(200);
-    expect(events).toEqual([]);
+    expect(events).toEqual([mcpEvent(tool)]);
   });
 
-  it("adds upgrade details to successful calls and counts only real tools", async () => {
+  it("adds upgrade details to successful calls and counts each recognized request once", async () => {
     const call = (domain: string) => ({ jsonrpc: "2.0", id: 3, method: "tools/call",
       params: { name: "audit_domain_agent_readiness", arguments: { domain } } });
     const { response, events } = await post("/mcp", [
@@ -2392,19 +2434,18 @@ describe("ops ingest payloads", () => {
       oneTimeUsd: 19, pro: { monthlyUsd: 99 }, freeMonthlyCompiles: 3, polarCheckoutUrl: "https://agentready.pistacks.com/checkout/fix-pack",
       wiseB2bInvoiceUrl: env.APP_ORIGIN + "/api/v1/lead",
     } } } });
-    expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ body: { stage: "mcp_call" } });
+    expect(events).toEqual(["initialize", "tools/list", call("").params.name, call("").params.name].map(name => mcpEvent(name)));
     expect((await post("/mcp", call("buyer-tools.io"), { "X-PiStack-Internal": "1" })).events).toEqual([]);
     expect((await post("/mcp", call("buyer-tools.io"), { "X-Synthetic": "1" })).events).toEqual([]);
     expect((await post("/mcp", call("buyer-tools.io"), {}, "https://agentready.preps.in")).events).toEqual([]);
   });
 
-  it("rejects malformed hosted searches before telemetry", async () => {
+  it("rejects malformed hosted searches with attribution", async () => {
     const { response, events } = await post("/mcp/hosted-tools.io", {
       jsonrpc: "2.0", id: 32, method: "tools/call", params: { name: "search_domain_knowledge", arguments: {} },
     });
     expect(await response.json()).toMatchObject({ error: { code: -32602 } });
-    expect(events).toEqual([]);
+    expect(events).toEqual([mcpEvent("search_domain_knowledge")]);
   });
 
   it("ignores client-reported upgrade clicks", async () => {
@@ -2420,7 +2461,7 @@ describe("ops ingest payloads", () => {
       const { events } = await post("/mcp", [
         { jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: input } } }, call,
       ]);
-      expect(events[0]).toMatchObject({ body: { toolName: call.params.name, clientInfo: { name: expected } } });
+      expect(events).toEqual([mcpEvent("initialize", expected), mcpEvent(call.params.name, expected)]);
       expect(JSON.stringify(events)).not.toContain(input);
     }
     const { events } = await post("/mcp", call, { "User-Agent": "codex-mcp-client/1.0" });

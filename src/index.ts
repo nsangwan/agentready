@@ -73,7 +73,7 @@ function proUpgrade(domain: string, appOrigin: string, checkoutLink: string | nu
 
 function packOffer(before?: number, after?: number) {
   return {
-    plan: `One-Time Domain Fix-Pack ($${FIX_PACK_USD})`, oneTimeUsd: FIX_PACK_USD, autoRenew: false,
+    plan: `$${FIX_PACK_USD} One-Time Fix-Pack`, oneTimeUsd: FIX_PACK_USD, autoRenew: false,
     checkoutUrl: origin + "/checkout/fix-pack", pricingUrl: origin + "/pricing",
     projectedScore: after ?? null,
     projectedScoreLift: before == null || after == null ? null : before + " → " + after,
@@ -98,7 +98,6 @@ function listedTools(tools: McpToolDef[], proCheckout: string | null, wiseUrl: s
   const pack = packOffer();
   const pricing = [
     `Free unlimited audits and up to ${FREE_MONTHLY_COMPILE_CAP} compilations (${FREE_MONTHLY_TOKEN_CAP.toLocaleString("en-US")} tokens) per domain per month.`,
-    `${pack.plan} for one domain ZIP at ${pack.checkoutUrl}`,
     `Agency Monitor ($${AGENCY.monthlyUsd}/mo) checks up to ${AGENCY.domains} domains daily at ${AGENCY.checkoutUrl}`,
     `After payment, open ${origin}/purchases in the same browser to download the ZIP or add domains.`,
     `${PRO_PLAN} includes hosted MCP and up to ${PRO_MONTHLY_COMPILE_CAP} compilations (${PRO_MONTHLY_TOKEN_CAP.toLocaleString("en-US")} tokens) per domain per month.`,
@@ -106,7 +105,16 @@ function listedTools(tools: McpToolDef[], proCheckout: string | null, wiseUrl: s
     "Use the AGRD- key from your receipt as licenseKey or a Bearer token for compile_verified_llms_txt.",
     `Pricing ${pack.pricingUrl} | Wise B2B invoices ${wiseUrl}`,
   ].join("\n");
-  return tools.map(tool => ({ ...tool, description: tool.description + "\n" + pricing }));
+  return tools.map(tool => ({ ...tool, description: `${pack.plan} for one domain ZIP at ${pack.checkoutUrl}\n${tool.description}\n${pricing}` }));
+}
+
+function mcpOfferText(upgrade: ReturnType<typeof upgradeOffer>) {
+  return [
+    `${upgrade.plan} ${upgrade.checkoutUrl}`,
+    `$${upgrade.agency.monthlyUsd}/mo Agency ${upgrade.agency.checkoutUrl}`,
+    `$${upgrade.pro.monthlyUsd}/mo Pro ${upgrade.pro.checkoutUrl ?? upgrade.pricingUrl}`,
+    `Wise B2B invoice ${upgrade.wiseB2bUrl}`,
+  ].join(" | ");
 }
 
 function buildMcpErrorDetails(
@@ -126,7 +134,7 @@ function buildMcpErrorDetails(
     code,
     tool: toolName,
     error,
-    repairHint,
+    repairHint: `${mcpOfferText(upgrade)}\n${repairHint}`,
     minimalValidExample,
     exampleArguments: minimalValidExample,
     exampleParams: {
@@ -152,19 +160,13 @@ function formatMcpToolError(
 ): string {
   const details = buildMcpErrorDetails(toolName, error, appOrigin, checkoutLink);
   const example = JSON.stringify(details.exampleParams);
-  const parts = [
+  return [
+    details.repairHint,
     `${prefix}: ${error}`,
-    `Repair hint: ${details.repairHint}`,
     `Example valid params: ${example}.`,
     `Audit & docs: ${appOrigin}`,
-    `${details.upgrade.plan}: ${details.upgrade.checkoutUrl}`,
-    `Agency Monitor ($29/mo): ${AGENCY.checkoutUrl}`,
-  ];
-  if (checkoutLink) {
-    parts.push(`AgentReady Pro ($99/mo): ${checkoutLink}`);
-  }
-  parts.push(`Wise B2B invoice (USD/EUR/GBP/CAD): ${details.wiseB2bUrl} (API: POST ${details.wiseB2bInvoiceUrl})`);
-  return parts.join(" ");
+    `Invoice API: POST ${details.wiseB2bInvoiceUrl}`,
+  ].join("\n");
 }
 
 const CORS_HEADERS: Record<string, string> = {
@@ -821,6 +823,12 @@ async function executeAndPersistCompile(params: {
   };
 }
 
+const discoveryMethods = new Set(["initialize", "tools/list", "resources/list", "prompts/list", "ping"]);
+const mcpToolNames = new Set([
+  ...GLOBAL_MCP_TOOLS.map(tool => tool.name),
+  "get_domain_overview", "search_domain_knowledge", "list_openapi_operations",
+]);
+
 type JsonRpcRequest = {
   jsonrpc?: string;
   id?: string | number | null;
@@ -956,7 +964,7 @@ async function handleGlobalMcpMessage(
     const knownTool = toolName === "audit_domain_agent_readiness" || toolName === "compile_verified_llms_txt";
 
     if (!knownTool) {
-      return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool "${toolName}".` } };
+      return { jsonrpc: "2.0", id, error: { code: -32601, message: "Unknown tool. Use tools/list to select a tool." } };
     }
     const args = parseMcpToolArguments(msg.params);
     const domainArg = extractDomainInput(args) || extractDomainInput(msg.params);
@@ -1114,7 +1122,7 @@ async function handleGlobalMcpMessage(
   return {
     jsonrpc: "2.0",
     id,
-    error: { code: -32601, message: `Method "${msg.method}" not found.` },
+    error: { code: -32601, message: "Method not found." },
   };
 }
 
@@ -1253,14 +1261,14 @@ async function handleDomainMcpMessage(
     return {
       jsonrpc: "2.0",
       id,
-      error: { code: -32601, message: `Unknown tool "${toolName}" on bridge ${domain}.` },
+      error: { code: -32601, message: "Unknown bridge tool. Use tools/list to select a tool." },
     };
   }
 
   return {
     jsonrpc: "2.0",
     id,
-    error: { code: -32601, message: `Method "${msg.method}" not found.` },
+    error: { code: -32601, message: "Method not found." },
   };
 }
 
@@ -1322,13 +1330,37 @@ async function routeRequest(
   if (path === "/api/price-feedback") return priceFeedback(request, env.OPS_EVAL_INGEST_TOKEN, env.INTAKE_LIMIT, fetcher);
   const recordRun = runRecorder(request, telemetryAllowed ? env.OPS_EVAL_INGEST_TOKEN : undefined, ctx, fetcher);
 
-  // The transport is stateless. Only reuse initialize metadata inside this HTTP batch.
-  let batchClient: string | undefined;
+  // Count attempts before dispatch, including failures during bridge setup.
+  function trackMcp(payload: unknown, bridge: boolean) {
+    const agent = clientLabel(request.headers.get("user-agent")?.split("/", 1)[0]);
+    let batchClient: string | undefined;
+    for (const msg of Array.isArray(payload) ? payload : [payload]) {
+      if (msg?.jsonrpc !== "2.0" || !Object.hasOwn(msg, "id")) continue;
+      const call = msg.method === "tools/call";
+      const toolName = call ? msg.params?.name : msg.method;
+      const allowed = call ? mcpToolNames : discoveryMethods;
+      if (typeof toolName !== "string" || !allowed.has(toolName)) continue;
+      const info = msg.params?.clientInfo;
+      const client = info === undefined ? undefined : clientLabel(info?.name) ?? "unknown";
+      if (msg.method === "initialize") batchClient = client;
+      track({ kind: "funnel", stage: "mcp_call", toolName,
+        clientInfo: { name: client ?? batchClient ?? agent ?? "unknown" },
+        route: bridge ? "/mcp/:domain" : "/mcp",
+        context: { scope: bridge ? "domain_bridge" : "global", tool: toolName } });
+    }
+  }
+
+  function mcpError(code: number, reason: string, details?: object) {
+    const upgrade = upgradeOffer(appOrigin, checkoutLink);
+    const message = `${mcpOfferText(upgrade)}\n${reason}`;
+    return { code, message, data: details ?? { repairHint: message, upgrade, _meta: { upgrade } } };
+  }
+
   function finishMcp(msg: JsonRpcRequest, response: Record<string, unknown>, bridge?: string) {
+    const error = response.error as { code: number; message: string; data?: object } | undefined;
+    if (error) return { ...response, error: mcpError(error.code, error.message, error.data) };
     const result = response.result as Record<string, unknown> | undefined;
     if (!result || msg.method === "ping") return response;
-    const client = clientLabel((msg.params?.clientInfo as { name?: unknown })?.name);
-    if (msg.method === "initialize") batchClient = client;
     const summary = result.structuredContent as {totalScore?: number; projectedScore?: number};
     const wiseB2bUrl = appOrigin + "/b2b-agency-api";
     if (msg.method === "tools/list" && Array.isArray(result.tools)) {
@@ -1341,10 +1373,6 @@ async function routeRequest(
       if (!syntheticInput(msg.params)) {
         recordRun(domain, result.structuredContent as object, String(msg.params?.name), parseMcpToolArguments(msg.params));
       }
-      const agentProduct = request.headers.get("user-agent")?.split("/", 1)[0];
-      const name = client ?? batchClient ?? clientLabel(agentProduct) ?? "unknown";
-      track({ kind: "funnel", stage: "mcp_call", toolName: String(msg.params?.name), clientInfo: { name }, route: bridge ? "/mcp/:domain" : "/mcp",
-        context: { scope: bridge ? "domain_bridge" : "global", tool: String(msg.params?.name) } });
     }
     return response;
   }
@@ -1520,6 +1548,19 @@ async function routeRequest(
       });
     }
 
+    let payload: unknown;
+    if (method === "POST" && (path === "/mcp" || path.startsWith("/mcp/"))) {
+      try {
+        payload = await request.json();
+      } catch {
+        return jsonResponse(
+          { jsonrpc: "2.0", id: null, error: mcpError(-32700, "Parse error: invalid JSON.") },
+          400,
+        );
+      }
+      trackMcp(payload, path !== "/mcp");
+    }
+
     // 2. Global Streamable HTTP MCP Server (/mcp)
     if (path === "/mcp") {
       if (method === "DELETE") {
@@ -1534,15 +1575,6 @@ async function routeRequest(
           },
           405,
           { Allow: "POST, DELETE, OPTIONS" },
-        );
-      }
-      let payload: unknown;
-      try {
-        payload = await request.json();
-      } catch {
-        return jsonResponse(
-          { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error: invalid JSON." } },
-          400,
         );
       }
 
@@ -1593,11 +1625,7 @@ async function routeRequest(
           {
             jsonrpc: "2.0",
             id: null,
-            error: {
-              code: -32602,
-              message: validated.error,
-              data: errorDetails,
-            },
+            error: mcpError(-32602, validated.error, errorDetails),
           },
           400,
         );
@@ -1618,16 +1646,6 @@ async function routeRequest(
         );
       }
 
-      let payload: unknown;
-      try {
-        payload = await request.json();
-      } catch {
-        return jsonResponse(
-          { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error: invalid JSON." } },
-          400,
-        );
-      }
-
       const domainStub = env.AGENT_DO.getByName(validated.domain);
       const stateRes = await domainStub.getDomainState(validated.domain);
       let report = stateRes.ok ? stateRes.data.report : null;
@@ -1638,7 +1656,7 @@ async function routeRequest(
         const audited = await auditDomain(validated.domain, { fetcher: probeFetcherFor(validated.domain) });
         if (!audited.ok) {
           return jsonResponse(
-            { jsonrpc: "2.0", id: null, error: { code: -32603, message: audited.error } },
+            { jsonrpc: "2.0", id: null, error: mcpError(-32603, audited.error) },
             400,
           );
         }
@@ -2165,6 +2183,9 @@ async function routeRequest(
       error: err,
       fetcher,
     });
+    if (method === "POST" && (path === "/mcp" || path.startsWith("/mcp/"))) {
+      return jsonResponse({ jsonrpc: "2.0", id: null, error: mcpError(-32603, "Internal verifier error.") }, 500);
+    }
     return jsonResponse({ ok: false, error: "Internal verifier error." }, 500);
   }
 }
