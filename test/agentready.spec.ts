@@ -325,6 +325,97 @@ describe("2. 25-Rule Deterministic Agent-Readiness Verifier (AR-01..AR-25)", () 
     expect(extractDomainSignals(domain, "https://" + domain, resources).supportContact).toBe(expected);
   });
 
+  it("finds footer support links beyond the first 18 nav links and scores AR-25 as warn (2/4)", () => {
+    const headerLinks = [
+      `<a href="https://example.com/security/advanced-security/code-security">Code Security</a>`,
+      ...Array.from({ length: 20 }, (_, i) => `<a href="/features/page-${i}">Feature ${i}</a>`),
+    ].join("\n");
+    const html = `<html><body><header>${headerLinks}</header><footer><a href="https://support.example.com">Support</a></footer></body></html>`;
+    const resources: ResourceMap = {
+      "/": {
+        path: "/",
+        url: "https://example.com/",
+        status: 200,
+        contentType: "text/html",
+        corsOrigin: null,
+        byteLength: html.length,
+        truncated: false,
+        durationMs: 1,
+        ok: true,
+        body: html,
+      },
+    };
+    const report = evaluateDomainResources("example.com", "https://example.com", resources);
+    const ar25 = report.rules.find((r) => r.id === "AR-25");
+    expect(report.signals.navLinks).toHaveLength(18);
+    expect(report.signals.supportContact).toBe("https://support.example.com/");
+    expect(ar25?.status).toBe("warn");
+    expect(ar25?.pointsEarned).toBe(2);
+    expect(ar25?.maxPoints).toBe(4);
+    expect(ar25?.evidence).toContain("https://support.example.com/");
+  });
+
+  it("still rejects product marketing /security/... links beyond the first 18 anchors", () => {
+    const headerLinks = Array.from({ length: 20 }, (_, i) => `<a href="/features/page-${i}">Feature ${i}</a>`).join("\n");
+    const html = `<html><body><header>${headerLinks}</header><footer><a href="https://example.com/security/advanced-security/code-security">Security Suite</a></footer></body></html>`;
+    const resources: ResourceMap = {
+      "/": {
+        path: "/",
+        url: "https://example.com/",
+        status: 200,
+        contentType: "text/html",
+        corsOrigin: null,
+        byteLength: html.length,
+        truncated: false,
+        durationMs: 1,
+        ok: true,
+        body: html,
+      },
+    };
+    const report = evaluateDomainResources("example.com", "https://example.com", resources);
+    const ar25 = report.rules.find((r) => r.id === "AR-25");
+    expect(report.signals.supportContact).toBeNull();
+    expect(ar25?.status).toBe("fail");
+    expect(ar25?.pointsEarned).toBe(0);
+  });
+
+  it("scores AR-25 as warn (2/4) when /.well-known/security.txt returns RFC 9116 Contact:", () => {
+    const securityTxt = "Contact: mailto:security@example.com\nExpires: 2027-01-01T00:00:00.000Z\n";
+    const resources: ResourceMap = {
+      "/": {
+        path: "/",
+        url: "https://example.com/",
+        status: 200,
+        contentType: "text/html",
+        corsOrigin: null,
+        byteLength: 40,
+        truncated: false,
+        durationMs: 1,
+        ok: true,
+        body: "<html><body><h1>Hello</h1></body></html>",
+      },
+      "/.well-known/security.txt": {
+        path: "/.well-known/security.txt",
+        url: "https://example.com/.well-known/security.txt",
+        status: 200,
+        contentType: "text/plain; charset=utf-8",
+        corsOrigin: null,
+        byteLength: securityTxt.length,
+        truncated: false,
+        durationMs: 1,
+        ok: true,
+        body: securityTxt,
+      },
+    };
+    const report = evaluateDomainResources("example.com", "https://example.com", resources);
+    const ar25 = report.rules.find((r) => r.id === "AR-25");
+    expect(report.signals.supportContact).toBe("https://example.com/.well-known/security.txt");
+    expect(ar25?.status).toBe("warn");
+    expect(ar25?.pointsEarned).toBe(2);
+    expect(ar25?.maxPoints).toBe(4);
+    expect(ar25?.evidence).toContain("https://example.com/.well-known/security.txt");
+  });
+
   it("scores AgentReady's own self-served routes at 100/100 (Grade A) across all 25 rules", async () => {
     const resources: ResourceMap = {};
     for (const path of AUDIT_PATHS) {

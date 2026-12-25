@@ -20,6 +20,7 @@ export const AUDIT_PATHS = [
   "/.well-known/mcp.json",
   "/.well-known/mcp/server-card.json",
   "/openapi.json",
+  "/.well-known/security.txt",
 ] as const;
 
 export const FETCH_TIMEOUT_MS = 6_000;
@@ -846,6 +847,32 @@ function collectJsonLdTypes(node: unknown, out: Set<string>): void {
   }
 }
 
+const MAX_SUPPORT_ANCHOR_SCAN = 1000;
+
+function isSupportContactLink(url: string, label: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  const { protocol, hostname, pathname } = parsed;
+  if (!/^https?:$/.test(protocol)) return false;
+  if (/^\/(?:security|trust)(?:\/|$)/i.test(pathname)) {
+    return /^\/(?:trust|security(?:\/(?:advisories|trust|disclosure))?)\/?$/i.test(pathname);
+  }
+  return /^(support|help|contact)\./i.test(hostname) ||
+    /^\/(?:\.well-known\/security\.txt|contact(?:-us)?|support|help)\/?$/i.test(pathname) ||
+    /^(?:(?:get|customer|technical|visit)\s+)?(?:contact|support|help)(?:\s+(?:us|center|support|desk))?$/i.test(label.trim());
+}
+
+function hasValidSecurityTxtContact(resource?: FetchedResource): boolean {
+  if (!resource?.ok || resource.byteLength <= 0 || isHtmlPayload(resource.body, resource.contentType)) {
+    return false;
+  }
+  return /^contact\s*:\s*\S+/im.test(resource.body);
+}
+
 export function extractDomainSignals(
   domain: string,
   originUrl: string,
@@ -874,23 +901,31 @@ export function extractDomainSignals(
 
   const navLinks: ExtractedLink[] = [];
   const seenUrls = new Set<string>();
+  let htmlContactLink: string | null = null;
+  let scannedAnchors = 0;
   const anchorRegex = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a>/gi;
   let aMatch: RegExpExecArray | null;
-  while ((aMatch = anchorRegex.exec(html)) !== null && navLinks.length < 18) {
+  while (
+    (aMatch = anchorRegex.exec(html)) !== null &&
+    (navLinks.length < 18 || (!htmlContactLink && scannedAnchors < MAX_SUPPORT_ANCHOR_SCAN))
+  ) {
+    scannedAnchors++;
     const rawHref = (aMatch[1] ?? aMatch[2] ?? "").trim();
     const label = stripTags(aMatch[3]);
     if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("javascript:") || rawHref.startsWith("mailto:")) {
       continue;
     }
-    if (label.length < 2 || label.length > 70) continue;
     try {
       const resolved = new URL(rawHref, originUrl);
       if (resolved.hostname === domain || resolved.hostname.endsWith(`.${domain}`)) {
         resolved.hash = "";
         const cleanUrl = resolved.toString();
-        if (!seenUrls.has(cleanUrl)) {
+        if (navLinks.length < 18 && label.length >= 2 && label.length <= 70 && !seenUrls.has(cleanUrl)) {
           seenUrls.add(cleanUrl);
           navLinks.push({ label, url: cleanUrl });
+        }
+        if (!htmlContactLink && isSupportContactLink(cleanUrl, label)) {
+          htmlContactLink = cleanUrl;
         }
       }
     } catch {
@@ -956,20 +991,13 @@ export function extractDomainSignals(
 
   let supportContact: string | null = null;
   const mailtoMatch = /mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i.exec(html);
+  const securityTxtRes = resources["/.well-known/security.txt"];
   if (mailtoMatch) {
     supportContact = mailtoMatch[1];
-  } else {
-    const contactLink = navLinks.find(({ url, label }) => {
-      const { protocol, hostname, pathname } = new URL(url);
-      if (!/^https?:$/.test(protocol)) return false;
-      if (/^\/(?:security|trust)(?:\/|$)/i.test(pathname)) {
-        return /^\/(?:trust|security(?:\/(?:advisories|trust|disclosure))?)\/?$/i.test(pathname);
-      }
-      return /^(support|help|contact)\./i.test(hostname) ||
-        /^\/(?:\.well-known\/security\.txt|contact(?:-us)?|support|help)\/?$/i.test(pathname) ||
-        /^(?:(?:get|customer|technical|visit)\s+)?(?:contact|support|help)(?:\s+(?:us|center|support|desk))?$/i.test(label.trim());
-    });
-    if (contactLink) supportContact = contactLink.url;
+  } else if (htmlContactLink) {
+    supportContact = htmlContactLink;
+  } else if (hasValidSecurityTxtContact(securityTxtRes)) {
+    supportContact = securityTxtRes?.url || new URL("/.well-known/security.txt", originUrl).toString();
   }
 
   return {
@@ -2175,6 +2203,10 @@ export function evaluateDomainResources(
       fix: "No change required; agent operators have clear auth and escalation metadata.",
     });
   } else if (signals.supportContact) {
+    const fromSecurityTxt =
+      hasValidSecurityTxtContact(resources["/.well-known/security.txt"]) &&
+      signals.supportContact.includes("/.well-known/security.txt");
+    const contactSource = fromSecurityTxt ? "RFC 9116 security.txt" : "HTML contact link";
     rules.push({
       id: "AR-25",
       pillar: "mcp",
@@ -2182,7 +2214,7 @@ export function evaluateDomainResources(
       status: "warn",
       pointsEarned: 2,
       maxPoints: 4,
-      evidence: `HTML contact link detected (${signals.supportContact}), missing structured contact/authentication object in ${discoveryPath}.`,
+      evidence: `${contactSource} detected (${signals.supportContact}), missing structured contact/authentication object in ${discoveryPath}.`,
       fix: `Add \`contact\` and \`authentication\` fields inside ${discoveryPath} for automated client onboarding.`,
     });
   } else {
