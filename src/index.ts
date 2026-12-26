@@ -88,10 +88,37 @@ function proUpgrade(domain: string, appOrigin: string, checkoutLink: string | nu
   };
 }
 
+function productionOrderTotal(event: Record<string, unknown>, order: Record<string, unknown>) {
+  const total = order.total_amount;
+  if (event.type !== "order.paid" || order.paid !== true ||
+      typeof order.id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(order.id) ||
+      typeof total !== "number" || !Number.isSafeInteger(total) || total <= 0) return;
+
+  for (const source of [event, event.metadata, order, order.metadata]) {
+    if (!source || typeof source !== "object") continue;
+    for (const [key, value] of Object.entries(source)) {
+      const name = key.toLowerCase().replaceAll("_", "");
+      if (/^(is)?(internal|sandbox|test|synthetic|preview)$/.test(name) &&
+          ![false, 0, "false", "0"].includes(value)) return;
+      if (/^(live|livemode|islive|paid)$/.test(name) && ![true, 1, "true", "1"].includes(value)) return;
+      if (name === "environment" && value !== "production" && value !== "live" && value !== "prod") return;
+      if (name === "source" && typeof value === "string" &&
+          /(?:^|[^a-z0-9])(sandbox|test|testing|qa|synthetic|internal|preview|smoke|mock|staging|local|dev)(?:$|[^a-z0-9])/i.test(value)) return;
+    }
+  }
+  return total;
+}
+
+const exportRecovery = {
+  upgradeUrl: origin + "/checkout/fix-pack",
+  purchasesUrl: origin + "/purchases",
+  wiseB2bUrl: origin + "/b2b-agency-api",
+};
+
 function packOffer(before?: number, after?: number) {
   return {
     plan: `$${FIX_PACK_USD} One-Time Fix-Pack`, oneTimeUsd: FIX_PACK_USD, autoRenew: false,
-    checkoutUrl: origin + "/checkout/fix-pack", pricingUrl: origin + "/pricing",
+    checkoutUrl: exportRecovery.upgradeUrl, purchasesUrl: exportRecovery.purchasesUrl, pricingUrl: origin + "/pricing",
     projectedScore: after ?? null,
     projectedScoreLift: before == null || after == null ? null : before + " → " + after,
     scoreDelta: before == null || after == null ? null : after - before,
@@ -1367,9 +1394,10 @@ async function routeRequest(
   const url = new URL(request.url);
   const path = url.pathname;
   const bearer = request.headers.get("authorization")?.match(/^Bearer\s+(AGRD-\S{1,250})$/i)?.[1];
-  const telemetryAllowed = url.origin === "https://agentready.pistacks.com" &&
+  const productionRequest = url.origin === "https://agentready.pistacks.com" &&
     !request.headers.has("x-pistack-internal") && url.searchParams.get("internal") !== "1" &&
-    !request.headers.has("x-synthetic") && !request.headers.has("x-pistack-synthetic") &&
+    !request.headers.has("x-synthetic") && !request.headers.has("x-pistack-synthetic");
+  const telemetryAllowed = productionRequest &&
     !/synthetic|smoke|healthcheck|uptimerobot|probe|curl\//i.test(request.headers.get("user-agent") ?? "");
   const track = (event: TelemetryEvent) => {
     if (telemetryAllowed) emitTelemetry(ctx, event, fetcher);
@@ -1795,8 +1823,7 @@ async function routeRequest(
             {
               ok: false,
               error: "A paid Fix-Pack ($19 one-time) bound to this domain or an AgentReady Pro license is required for the complete production Deployment Kit.",
-              upgradeUrl: packOffer().checkoutUrl,
-              purchasesUrl: `${origin}/purchases`,
+              ...exportRecovery,
               previewUrl: `/api/v1/workspace/${wsId}/export/preview-kit.zip`,
             },
             403,
@@ -1860,8 +1887,8 @@ async function routeRequest(
       page.headers.set("X-Frame-Options", "DENY");
       return page;
     }
-    if (method === "GET" && /^\/(?:api\/)?checkout(?:\/(?:fix-pack|agency|pro|monthly|pro-monthly|agentready-pro))?\/?$/.test(path)) {
-      const tier = path.includes("/fix-pack") ? "fix-pack" : path.includes("/agency") ? "agency" : "pro";
+    if (method === "GET" && /^\/(?:api\/)?checkout(?:\/(?:fix-pack|19|polar|agency|pro|monthly|pro-monthly|agentready-pro))?\/?$/.test(path)) {
+      const tier = (path.includes("/fix-pack") || path.includes("/19")) ? "fix-pack" : path.includes("/agency") ? "agency" : "pro";
       const destination = tier === "pro" ? target : livePolarTarget(tier === "agency"
         ? env.POLAR_AGENCY_29_CHECKOUT_URL : env.POLAR_FIXPACK_19_CHECKOUT_URL);
       const product = tier === "agency" ? env.POLAR_AGENCY_29_PRODUCT_ID : env.POLAR_FIXPACK_19_PRODUCT_ID;
@@ -1903,14 +1930,14 @@ async function routeRequest(
       const duplicate = /(?:^|;\s*)__Host-agentready-upgrade=1(?:;|$)/.test(request.headers.get("cookie") ?? "");
       if (tier !== "pro" && url.origin !== origin) return Response.redirect(origin + "/checkout/" + tier, 307);
       const checkout = new URL(destination);
-      const id = crypto.randomUUID();
-      const reference = await sha256Hex(id);
+      const reference = crypto.randomUUID();
       checkout.searchParams.set("reference_id", reference);
       const headers = new Headers({ Location: checkout.href, "Cache-Control": "no-store" });
       if (tier !== "pro") {
-        // First purchases retain the legacy hash lookup. Repeat checkouts share only the recovery cookie.
-        if (session) await billing().linkCheckout(reference, await sha256Hex(session));
-        headers.append("Set-Cookie", "__Host-ar-orders=" + (session || id) + "; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Lax");
+        // Never expose the recovery cookie in a Polar URL.
+        const owner = session || crypto.randomUUID();
+        await billing().linkCheckout(reference, await sha256Hex(owner));
+        headers.append("Set-Cookie", "__Host-ar-orders=" + owner + "; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Lax");
       }
       if (telemetryAllowed && !isHead && !speculative && navigation && !duplicate && agent && /^Mozilla\/5\.0\b/i.test(agent) &&
           !/bot|spider|crawl|preview|curl|prefetch|prerender|headless|mcpclient|python|wget|playwright|puppeteer|selenium|webdriver|phantomjs|lighthouse|pagespeed|monitor|scanner|axios|node-fetch|undici|httpclient|httpx|go-http|postman|scrapy|automation/i.test(agent)) {
@@ -2264,9 +2291,8 @@ async function routeRequest(
       const owner = pack && session && request.headers.get("origin") === origin ? await sha256Hex(session) : "";
       const paymentRequired = () => jsonResponse({
         ok: false,
-        error: "A paid Fix-Pack for this domain is required.",
-        upgradeUrl: packOffer().checkoutUrl,
-        purchasesUrl: origin + "/purchases",
+        error: "A paid $19 Fix-Pack for this domain is required.",
+        ...exportRecovery,
       }, 403);
       if (pack) {
         const domain = normalizeAndValidateDomain(rawDomain);
@@ -2305,7 +2331,7 @@ async function routeRequest(
             ok: false,
             code: compiled.code,
             error: compiled.error,
-            upgradeUrl: packOffer().checkoutUrl,
+            ...exportRecovery,
             proUpgradeUrl: polarCheckoutUrl,
           },
           compiled.status,
@@ -2429,6 +2455,7 @@ async function routeRequest(
         ? request.headers.get("webhook-id")!
         : "body:" + btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", rawBody))));
       const { recorded, resumeMonitor } = await billing().recordBillingEntitlement({
+        totalAmountCents: productionRequest ? productionOrderTotal(eventPayload, d) : undefined,
         eventId, eventType, productId, active, domain: cleanDomain, reference: field(d.metadata, "reference_id"),
         key: refund || (licenseOnly && active) ? "" : key,
         customer: refund ? "" : str(d.customer_id) || field(d.customer, "id"),

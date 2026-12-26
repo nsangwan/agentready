@@ -159,6 +159,11 @@ export class AgentReadyDO extends DurableObject<Env & Offers> {
           reset_at INTEGER NOT NULL
         );
       `);
+      // Pre-#261 rows have no signed total and cannot prove revenue.
+      const sql = this.ctx.storage.sql;
+      if (!sql.exec("PRAGMA table_info(pending_paid)").toArray().some(column => column.name === "total_cents")) {
+        sql.exec("ALTER TABLE pending_paid ADD COLUMN total_cents INTEGER");
+      }
     });
   }
 
@@ -323,7 +328,7 @@ export class AgentReadyDO extends DurableObject<Env & Offers> {
   }
 
   async recordBillingEntitlement(p: {
-    reference?: string; eventId: string; eventType: string; productId: string; key: string; customer: string;
+    totalAmountCents?: number; reference?: string; eventId: string; eventType: string; productId: string; key: string; customer: string;
     subscription: string; order: string; domain: string; active: boolean; expires: number; changed: number;
   }): Promise<{ recorded: boolean; paid: boolean; resumeMonitor?: string }> {
     const ignored = { recorded: false, paid: false };
@@ -352,14 +357,17 @@ export class AgentReadyDO extends DurableObject<Env & Offers> {
       if (!subject) return { recorded: true, paid: false };
       if (p.order) sql.exec("INSERT OR IGNORE INTO polar_orders VALUES (?, ?)", p.order, subject);
       // A later subscription update can arrive first. Count the order without rolling back the grant.
-      const paid = p.active && p.eventType === "order.paid" && !!p.order &&
+      const total = p.totalAmountCents;
+      const paid = total !== undefined && Number.isSafeInteger(total) && total > 0 &&
+        p.active && p.eventType === "order.paid" && !!p.order &&
         sql.exec("INSERT OR IGNORE INTO paid_orders VALUES (?) RETURNING order_id", p.order).toArray().length === 1;
-      if (paid) sql.exec("INSERT INTO pending_paid (order_id, due) VALUES (?, ?)", p.order, Date.now());
+      if (paid) sql.exec("INSERT INTO pending_paid (order_id, due, total_cents) VALUES (?, ?, ?)", p.order, Date.now(), total);
       // A subscription update may have arrived before the original checkout metadata.
       let reference = purchase?.reference || "";
-      if (separate && !reference && p.active && p.reference && /^[a-f0-9]{64}$/.test(p.reference)) {
+      if (separate && !reference && p.active && p.reference) {
         reference = sql.exec<{owner: string}>(
-          "SELECT owner FROM checkout_links WHERE reference = ?", p.reference).toArray()[0]?.owner ?? p.reference;
+          "SELECT owner FROM checkout_links WHERE reference = ?", p.reference).toArray()[0]?.owner ??
+          (/^[a-f0-9]{64}$/.test(p.reference) ? p.reference : "");
         if (purchase) sql.exec("UPDATE purchases SET reference = ? WHERE subject = ?", reference, subject);
       }
       if (old && (old.changed > p.changed || (!old.active && p.active && old.changed === p.changed))) {
@@ -453,21 +461,27 @@ export class AgentReadyDO extends DurableObject<Env & Offers> {
     if (owner) return this.checkNext(owner);
     const storage = this.ctx.storage;
     const sql = storage.sql;
-    const batch = sql.exec<{ order_id: string; attempts: number }>(
-      "SELECT order_id, attempts FROM pending_paid WHERE due <= ? ORDER BY due LIMIT 10", Date.now()).toArray();
+    const batch = sql.exec<{ order_id: string; attempts: number; total_cents: number | null }>(
+      "SELECT order_id, attempts, total_cents FROM pending_paid WHERE due <= ? ORDER BY due LIMIT 10", Date.now()).toArray();
     // Keep recovery armed even if the isolate stops during outbound I/O.
     if (batch.length) await storage.setAlarm(Date.now() + 60_000);
-    for (const { order_id, attempts } of batch) {
+    for (const { order_id, attempts, total_cents } of batch) {
+      if (!order_id.trim() || total_cents === null || !Number.isSafeInteger(total_cents) || total_cents <= 0) {
+        sql.exec("DELETE FROM pending_paid WHERE order_id = ?", order_id);
+        continue;
+      }
+      const digest = await sha256Hex(order_id);
       let status = 0;
       try {
         const response = await fetch("https://ops.pistacks.com/v1/event", {
           method: "POST", redirect: "manual", signal: AbortSignal.timeout(5000),
           headers: {
             "Content-Type": "application/json", "User-Agent": "AgentReady/1.0",
-            "Idempotency-Key": "agentready:checkout_paid:" + await sha256Hex(order_id),
+            "Idempotency-Key": "agentready:checkout_paid:" + digest,
           },
           body: JSON.stringify({
             app: "agentready", kind: "funnel", stage: "checkout_paid", isBot: false,
+            order_id: digest, paid: true, totalAmountCents: total_cents,
             route: "/api/webhooks/polar", context: JSON.stringify({ eventType: "order.paid", status: "active" }),
           }),
         });

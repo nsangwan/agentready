@@ -8,6 +8,7 @@ import {
   waitOnExecutionContext,
 } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
+import { sha256Hex } from "../src/do";
 import registry from "../server.json";
 import { compileAndVerifyBundle } from "../src/compiler";
 import { handleWorkerRequest } from "../src/index";
@@ -751,6 +752,7 @@ describe("3. AI llms.txt + Hosted MCP Compiler, Self-Verifier & Quotas", () => {
     const body = (await cappedRes.json()) as { ok: boolean; code: string; upgradeUrl: string };
     expect(body.ok).toBe(false);
     expect(body.code).toBe("QUOTA_EXCEEDED");
+    expect(body).toMatchObject({ purchasesUrl: env.APP_ORIGIN + "/purchases", wiseB2bUrl: env.APP_ORIGIN + "/b2b-agency-api" });
     expect(body.upgradeUrl).toBe("https://agentready.pistacks.com/checkout/fix-pack");
   });
 
@@ -1467,6 +1469,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
   const benefit = "9b4ac3fb-17d7-4350-8de1-28c8ad177d07";
   const origin = "https://agentready.pistacks.com";
 
+  const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
   const webhookUrl = origin + "/api/webhooks/polar";
 
   async function checkDelivery(headers: Record<string, string>, body = '{"private":"customer@example.org"}') {
@@ -1562,9 +1565,10 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     const location = new URL(response.headers.get("Location")!);
     expect(location.pathname).toBe(tier === "agency" ? "/monitor" : "/pack");
     const reference_id = location.searchParams.get("reference_id");
-    expect(reference_id).toMatch(/^[a-f0-9]{64}$/);
+    expect(reference_id).toMatch(uuidV4);
     const cookie = response.headers.get("Set-Cookie")!.split(";")[0];
-    return { reference_id: reference_id!, cookie };
+    expect(cookie).not.toContain(reference_id);
+    return { reference_id: reference_id!, cookie, owner: await sha256Hex(cookie.split("=")[1]) };
   }
 
   it("binds a paid ZIP to one domain, isolates Pro and honors scoped refunds", async () => {
@@ -1581,6 +1585,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
       ok: false,
       upgradeUrl: "https://agentready.pistacks.com/checkout/fix-pack",
       purchasesUrl: "https://agentready.pistacks.com/purchases",
+      wiseB2bUrl: "https://agentready.pistacks.com/b2b-agency-api",
     });
     await deliver("order.paid", data, "2026-01-02");
     const billing = env.AGENT_DO.getByName("__billing__");
@@ -1599,34 +1604,83 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     expect((await download("packed.io")).status).toBe(403);
   });
 
+  it("drops legacy paid alarms without sending or retrying them", async () => {
+    const billing = env.AGENT_DO.getByName("__billing__");
+    await runInDurableObject(billing, async (_, state) => {
+      state.storage.sql.exec("INSERT INTO pending_paid (order_id, due) VALUES ('legacy', 0)");
+      await state.storage.setAlarm(Date.now() + 60_000);
+    });
+    const ops = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 202 }));
+    try {
+      expect(await runDurableObjectAlarm(billing)).toBe(true);
+      expect(ops).not.toHaveBeenCalled();
+      expect(await runDurableObjectAlarm(billing)).toBe(false);
+    } finally {
+      ops.mockRestore();
+    }
+  });
+
+  it("keeps signed internal, synthetic and preview requests out of Ops", async () => {
+    const billing = env.AGENT_DO.getByName("__billing__");
+    for (const marker of ["x-pistack-internal", "x-pistack-synthetic", "x-synthetic", "preview"]) {
+      const body = JSON.stringify({ type: "order.paid", data: {
+        id: marker, product_id: product, paid: true, total_amount: 1900,
+      } });
+      const request = new Request(marker === "preview" ? "https://preview.workers.dev/api/webhooks/polar" : webhookUrl, {
+        method: "POST", body, headers: { [marker]: "1", "x-polar-signature": await signHmacHex(secret, body) },
+      });
+      expect((await invokeWorker(request, { polarSecret: secret })).status).toBe(200);
+      expect(await runDurableObjectAlarm(billing)).toBe(false);
+    }
+  });
+
+  it("excludes free, unproven and non-production signed orders from the paid queue", async () => {
+    const billing = env.AGENT_DO.getByName("__billing__");
+    const invalid = [
+      { total_amount: 0, discount_amount: 1900 }, { total_amount: undefined, net_amount: 1900 },
+      { total_amount: -1 }, { total_amount: 1.5 }, { total_amount: Number.MAX_SAFE_INTEGER + 1 },
+      { total_amount: "1900" }, { paid: false }, { paid: "true" }, { paid: undefined },
+      { id: "   " }, { test: true }, { environment: "sandbox" }, { livemode: false },
+      { metadata: { internal: "1" } }, { metadata: { source: "preview-checkout" } },
+      { metadata: { isSynthetic: true } }, { metadata: { is_test: true } },
+    ];
+    for (const [i, fields] of invalid.entries()) {
+      const response = await deliver("order.paid", {
+        id: "excluded_" + i, product_id: product, paid: true, total_amount: 1900, ...fields,
+      });
+      expect(response.status).toBe(200);
+      expect(await runDurableObjectAlarm(billing), JSON.stringify(fields)).toBe(false);
+    }
+  });
+
   it("caps Agency at 25, runs the scheduled check and stops on revocation", async () => {
-    const { reference_id, cookie } = await checkout("agency");
+    const { reference_id, cookie, owner } = await checkout("agency");
     const data = { id: "sub_monitor", product_id: "product_agency", metadata: {reference_id} };
     await deliver("subscription.active", data, "2026-01-01");
-    const monitor = env.AGENT_DO.getByName("monitor:" + reference_id);
+    const monitor = env.AGENT_DO.getByName("monitor:" + owner);
     const add = () => invokeWorker(new Request(env.APP_ORIGIN + "/purchases", {
       method: "POST", headers: { cookie, origin: env.APP_ORIGIN }, body: new URLSearchParams({domain:"client.io"}),
     }));
     expect((await add()).status).toBe(303);
-    for (let n = 0; n < 25; n++) await monitor.monitor(reference_id, "site" + n + ".io");
-    expect(await monitor.monitor(reference_id)).toHaveLength(25);
+    for (let n = 0; n < 25; n++) await monitor.monitor(owner, "site" + n + ".io");
+    expect(await monitor.monitor(owner)).toHaveLength(25);
     await runDurableObjectAlarm(monitor);
-    expect((await monitor.monitor(reference_id)).filter(row => row.checked)).toHaveLength(1);
+    expect((await monitor.monitor(owner)).filter(row => row.checked)).toHaveLength(1);
     await deliver("subscription.revoked", data, "2026-01-03");
     await deliver("subscription.resumed", data, "2026-01-02");
     expect((await add()).status).not.toBe(303);
     await runDurableObjectAlarm(monitor);
-    expect((await monitor.monitor(reference_id)).filter(row => row.checked)).toHaveLength(1);
+    expect((await monitor.monitor(owner)).filter(row => row.checked)).toHaveLength(1);
     await deliver("subscription.resumed", data, "2026-01-04");
     expect(await runDurableObjectAlarm(monitor)).toBe(true);
-    expect((await monitor.monitor(reference_id)).filter(row => row.checked)).toHaveLength(2);
+    expect((await monitor.monitor(owner)).filter(row => row.checked)).toHaveLength(2);
   });
 
   it("acknowledges nested product orders without billing_reason and retries Ops independently", async () => {
     const billing = env.AGENT_DO.getByName("__billing__");
     await runDurableObjectAlarm(billing);
     const key = "AGRD-RETRY";
-    const order = { id: "retry", product: { id: product }, license_key: key, metadata: { workspace_id: "ws" } };
+    const order = { id: "retry", paid: true, total_amount: 1900, product: { id: product }, license_key: key, metadata: { workspace_id: "ws" } };
     expect((await deliver("customer.updated", order)).status).toBe(200);
     expect((await deliver("order.paid", { ...order, product_id: "other" })).status).toBe(200);
     expect(await runDurableObjectAlarm(billing)).toBe(false);
@@ -1773,8 +1827,8 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     const references = new Set<string>();
     const cookie = "__Host-ar-orders=" + crypto.randomUUID();
     for (const prefix of ["/checkout", "/api/checkout"]) {
-      for (const suffix of ["", "/pro", "/monthly", "/pro-monthly", "/agentready-pro", "/agency", "/fix-pack"]) {
-        const tier = suffix === "/agency" || suffix === "/fix-pack" ? suffix : "/pro";
+      for (const suffix of ["", "/pro", "/monthly", "/pro-monthly", "/agentready-pro", "/agency", "/fix-pack", "/19", "/polar"]) {
+        const tier = suffix === "/agency" ? suffix : ["/fix-pack", "/19"].includes(suffix) ? "/fix-pack" : "/pro";
         const target = tier === "/agency" ? checkoutEnv.POLAR_AGENCY_29_CHECKOUT_URL :
           tier === "/fix-pack" ? checkoutEnv.POLAR_FIXPACK_19_CHECKOUT_URL : env.POLAR_CHECKOUT_URL;
         for (const slash of ["", "/"]) {
@@ -1793,7 +1847,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
           expect(res.status).toBe(307);
           const location = new URL(res.headers.get("Location")!);
           const reference = location.searchParams.get("reference_id")!;
-          expect(location.searchParams.getAll("reference_id")).toEqual([expect.stringMatching(/^[a-f0-9]{64}$/)]);
+          expect(location.searchParams.getAll("reference_id")).toEqual([expect.stringMatching(uuidV4)]);
           expect(references.has(reference)).toBe(false);
           references.add(reference);
           location.searchParams.delete("reference_id");
@@ -1806,7 +1860,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
   });
 
   it("recovers repeat purchases with the original cookie after a signed webhook", async () => {
-    const { cookie, reference_id } = await checkout("fix-pack");
+    const { cookie, reference_id, owner } = await checkout("fix-pack");
     const res = await handleWorkerRequest(new Request(origin + "/api/checkout/agency", {
       headers: { cookie, "X-PiStack-Internal": "1" },
     }), checkoutEnv, createExecutionContext());
@@ -1814,7 +1868,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     const next = new URL(res.headers.get("location")!).searchParams.get("reference_id");
     expect(next).not.toBe(reference_id);
     await deliver("subscription.active", { id: "sub_repeat", product_id: "product_agency", metadata: { reference_id: next } });
-    expect((await env.AGENT_DO.getByName("__billing__").purchases(reference_id)).agency).toBeTruthy();
+    expect((await env.AGENT_DO.getByName("__billing__").purchases(owner)).agency).toBeTruthy();
   });
 
   it("enforces product, expiry, scope and refund ordering for bearer access", async () => {
@@ -2549,7 +2603,7 @@ describe("ops ingest payloads", () => {
     const route = "/api/webhooks/polar";
     async function deliver(type: string, id: string, attempt: number) {
       const timestamp = type === "subscription.active" ? "2026-12-20T01:00:00Z" : "2026-12-20T00:00:00Z";
-      const body = { type, timestamp, data: { id, product_id: env.POLAR_PRODUCT_ID, subscription_id: "sub_ops",
+      const body = { type, timestamp, data: { id, paid: true, total_amount: 1900, net_amount: 1700, product_id: env.POLAR_PRODUCT_ID, subscription_id: "sub_ops",
         customer: { email: "customer@example.org" } } };
       const ts = Math.floor(Date.now() / 1000);
       const delivery = "ops-" + attempt;
@@ -2577,6 +2631,7 @@ describe("ops ingest payloads", () => {
       expect(new Headers(init?.headers).get("User-Agent")).toBe("AgentReady/1.0");
       expect(JSON.parse(String(init?.body))).toStrictEqual({
         app: "agentready", kind: "funnel", stage: "checkout_paid", route, isBot: false,
+        order_id: await sha256Hex("order_a"), totalAmountCents: 1900, paid: true,
         context: '{"eventType":"order.paid","status":"active"}',
       });
       await deliver("order.paid", "order_a", 3);
