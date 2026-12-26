@@ -1093,9 +1093,12 @@ export class ReadinessAdvisorAgent extends AIChatAgent<AdvisorEnv, AdvisorPublic
         messages: modelMessages,
         tools,
         maxOutputTokens: 1200,
-        stopWhen: stepCountIs(5),
-        prepareStep: ({ stepNumber }) => {
-          if (stepNumber >= 4) {
+        stopWhen: stepCountIs(4),
+        prepareStep: ({ stepNumber, steps }) => {
+          const alreadyProposed = steps.some((s) =>
+            s.toolCalls.some((tc) => tc.toolName.startsWith("propose_")),
+          );
+          if (stepNumber >= 3 || alreadyProposed) {
             return { activeTools: [], toolChoice: "none" as const };
           }
           return {};
