@@ -5,19 +5,34 @@
   "type": "module",
   "description": "25-rule Agent-Readiness Auditor, Verified llms.txt Compiler & Hosted Streamable HTTP MCP Bridge",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "build:client": "esbuild src/client/advisor-chat.tsx --bundle --format=esm --minify --jsx=automatic --outfile=public/assets/advisor-chat.js && esbuild src/client/home-app.ts --bundle --format=iife --minify --outfile=public/assets/home-app.js && cp src/client/advisor-chat.css public/assets/advisor-chat.css",
+    "dev": "npm run build:client && wrangler dev",
+    "deploy": "npm run build:client && wrangler deploy",
     "types": "wrangler types",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
     "test": "vitest run"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.11.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.25.12",
     "typescript": "5.8.3",
     "vitest": "4.1.4",
     "wrangler": "4.172.1"
   },
   "dependencies": {
-    "fflate": "^0.8.2"
+    "@ai-sdk/react": "^4.0.216",
+    "@cloudflare/ai-chat": "^0.13.0",
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/server": "^2.6.0",
+    "agents": "^0.38.1",
+    "ai": "^7.1.20",
+    "fflate": "^0.8.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
   }
 }

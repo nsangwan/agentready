@@ -1,3 +1,11 @@
+import { routeAgentRequest } from "agents";
+import { ReadinessAdvisorAgent } from "./advisor-agent";
+import {
+  buildPreviewKitZip,
+  buildProductionKitZip,
+  buildWorkspaceArtifacts,
+  DOSSIER_HTTP_CSP,
+} from "./artifacts";
 import { fixPack, origin, productTier, type Offers } from "./offers";
 import { priceFeedback, runRecorder, syntheticInput } from "./evals";
 import { readBoundedBody } from "./body";
@@ -16,6 +24,7 @@ import type {
   CompiledBundle,
   LeaderboardEntry,
   McpToolDef,
+  ResourceMap,
 } from "./types";
 import {
   diagnostics,
@@ -32,11 +41,19 @@ import {
   renderPricingPage,
   escapeHtml,
 } from "./ui";
-import { auditDomain, extractDomainInput, isEmptyDomainToken, normalizeAndValidateDomain } from "./verifier";
+import { evaluateStagingUpload, MAX_UPLOAD_BODY_BYTES } from "./upload";
+import {
+  APPROVED_SELF_AUDIT_PATHS,
+  auditDomain,
+  extractDomainInput,
+  isEmptyDomainToken,
+  normalizeAndValidateDomain,
+} from "./verifier";
+import { buildAuditWorkbookXlsx } from "./xlsx";
 
-export { AgentReadyDO };
+export { AgentReadyDO, ReadinessAdvisorAgent };
 
-type WorkerEnv = Env & Offers & {
+type WorkerEnv = Omit<Env, "INTAKE_EMAIL" | "INTAKE_LIMIT" | "INTENT_LIMIT"> & Offers & {
   OPS_EVAL_INGEST_TOKEN?: string;
   POLAR_WEBHOOK_SECRET?: string;
   SENTRY_DSN?: string;
@@ -713,13 +730,52 @@ function resolveProbeFetcher(
   try {
     const selfHost = new URL(appOrigin).hostname.toLowerCase();
     if (validated.ok && validated.domain === selfHost) {
-      return ((input: RequestInfo | URL, init?: RequestInit) =>
-        handleWorkerRequest(new Request(input, init), env, ctx)) as typeof fetch;
+      return ((input: RequestInfo | URL, init?: RequestInit) => {
+        const reqUrl = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        if (!APPROVED_SELF_AUDIT_PATHS.has(reqUrl.pathname)) {
+          return Promise.resolve(new Response("Not Found", { status: 404 }));
+        }
+        // Strip cookies, authorization, and internal headers on self-audit probes
+        return handleWorkerRequest(
+          new Request(reqUrl.toString(), {
+            method: "GET",
+            headers: {
+              Accept: new Headers(init?.headers).get("Accept") || "*/*",
+              "User-Agent": "AgentReadyVerifier/1.0 (+https://agentready.pistacks.com)",
+            },
+          }),
+          env,
+          ctx,
+        );
+      }) as typeof fetch;
     }
   } catch {
     // fallback to global fetch
   }
   return fetch;
+}
+
+function generateWorkspaceId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return `ws_${[...bytes].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+function isLocalDevHost(url: URL): boolean {
+  return url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1");
+}
+
+function readWorkspaceSessionToken(request: Request, url: URL): string {
+  const cookieHeader = request.headers.get("cookie") ?? "";
+  const name = isLocalDevHost(url) ? "ar-ws" : "__Host-ar-ws";
+  const match = cookieHeader.match(new RegExp(`(?:^|;\\s*)${name}=([a-f0-9-]{36})(?:;|$)`));
+  return match?.[1] ?? "";
+}
+
+function buildWorkspaceSessionCookie(token: string, url: URL): string {
+  const localDev = isLocalDevHost(url);
+  const name = localDev ? "ar-ws" : "__Host-ar-ws";
+  return `${name}=${token}; Max-Age=2592000; Path=/; HttpOnly; SameSite=Lax${localDev ? "" : "; Secure"}`;
 }
 
 async function executeAndPersistAudit(
@@ -754,7 +810,7 @@ async function executeAndPersistCompile(params: {
   appOrigin: string;
   fetcher?: typeof fetch;
 }): Promise<
-  | { ok: true; report: AuditReport; bundle: CompiledBundle; remainingCompiles: number }
+  | { ok: true; report: AuditReport; resources: ResourceMap; bundle: CompiledBundle; remainingCompiles: number }
   | { ok: false; status: number; code: string; error: string }
 > {
   const validated = normalizeAndValidateDomain(params.rawDomain);
@@ -818,6 +874,7 @@ async function executeAndPersistCompile(params: {
   return {
     ok: true,
     report,
+    resources,
     bundle,
     remainingCompiles: quota.data.remainingCompiles,
   };
@@ -1384,7 +1441,383 @@ async function routeRequest(
   }
 
   if (method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: CORS_HEADERS });
+    const isPrivatePath =
+      path.startsWith("/agents/") || path === "/api/v1/workspace" || path.startsWith("/api/v1/workspace/") || path === "/api/v1/audit/upload";
+    return new Response(null, {
+      status: 204,
+      headers: isPrivatePath ? { ...CORS_HEADERS, "Cache-Control": "private, no-store" } : CORS_HEADERS,
+    });
+  }
+
+  const resolveAdvisorMaxTurns = async (domain: string): Promise<number> => {
+    const proSessionCookie = request.headers.get("cookie")?.match(/(?:^|;\s*)__Host-agentready=([a-f0-9-]{36})(?:;|$)/)?.[1];
+    if (bearer) {
+      const check = await billing().verifyLicenseKey(bearer, domain);
+      if (check.ok && check.data.valid) return 100;
+    }
+    if (proSessionCookie && (await billing().hasProSession(proSessionCookie, domain))) {
+      return 100;
+    }
+    if (session) {
+      const purchaseOwner = await sha256Hex(session);
+      const access = await billing().purchases(purchaseOwner);
+      if (access.agency || access.domains.includes(domain)) return 100;
+    }
+    return 25;
+  };
+
+  // Isolated private exception boundary: workspace, upload, and advisor routes NEVER leak to Sentry/ops telemetry.
+  if (path.startsWith("/agents/") || path === "/api/v1/workspace" || path.startsWith("/api/v1/workspace/") || path === "/api/v1/audit/upload") {
+    try {
+      // 0. Isolated ReadinessAdvisorAgent route (/agents/readiness-advisor/:id/*)
+      // Strictly authorized via HttpOnly workspace session cookie + Origin check BEFORE SDK dispatch.
+      // AGENT_DO is NEVER passed to routeAgentRequest so it is unreachable via /agents/*.
+      if (path.startsWith("/agents/")) {
+        const wsMatch = /^\/agents\/readiness-advisor\/(ws_[a-f0-9]{32})(?:\/|$)/.exec(path);
+        if (!wsMatch) {
+          return jsonResponse({ ok: false, error: "Agent route not found." }, 404, { "Cache-Control": "private, no-store" });
+        }
+        const wsId = wsMatch[1];
+        const isWsUpgrade = (request.headers.get("upgrade") || "").toLowerCase() === "websocket";
+        const reqOrigin = request.headers.get("origin");
+        if ((isWsUpgrade || method !== "GET") && reqOrigin !== url.origin) {
+          return jsonResponse({ ok: false, error: "Cross-origin agent request blocked." }, 403, { "Cache-Control": "private, no-store" });
+        }
+        const wsToken = readWorkspaceSessionToken(request, url);
+        if (!wsToken) {
+          return jsonResponse({ ok: false, error: "Workspace session required." }, 403, { "Cache-Control": "private, no-store" });
+        }
+        const ownerHash = await sha256Hex(wsToken);
+        const advisorStub = env.READINESS_ADVISOR.getByName(wsId);
+        const ownerCheck = await advisorStub.verifyOwner(ownerHash);
+        if (!ownerCheck.exists || !ownerCheck.authorized) {
+          return jsonResponse({ ok: false, error: "Workspace not found or unauthorized." }, 403, { "Cache-Control": "private, no-store" });
+        }
+        if (ownerCheck.expired) {
+          return jsonResponse({ ok: false, error: "Workspace expired. Start a new audit." }, 410, { "Cache-Control": "private, no-store" });
+        }
+        const agentRes = await routeAgentRequest(request, {
+          READINESS_ADVISOR: env.READINESS_ADVISOR,
+        });
+        if (agentRes) {
+          if (agentRes.status === 101) return agentRes;
+          const headers = new Headers(agentRes.headers);
+          headers.set("Cache-Control", "private, no-store");
+          return new Response(agentRes.body, { status: agentRes.status, statusText: agentRes.statusText, headers });
+        }
+        return jsonResponse({ ok: false, error: "Agent endpoint not found." }, 404, { "Cache-Control": "private, no-store" });
+      }
+
+      // 0b. Private Workspace Creation, Staging Upload, Deletion & Exports
+      if (method === "POST" && path === "/api/v1/workspace") {
+        const reqOrigin = request.headers.get("origin");
+        if (reqOrigin && reqOrigin !== url.origin) {
+          return jsonResponse({ ok: false, error: "Cross-origin workspace creation blocked." }, 403, { "Cache-Control": "private, no-store" });
+        }
+        const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+        const lim = await env.AGENT_DO.getByName("__ratelimit__").consumeHourlyLimit(`ws:${ip}`, 10);
+        if (!lim.allowed) {
+          return jsonResponse({ ok: false, error: "Hourly workspace creation limit (10/hr) reached. Try again later." }, 429, { "Cache-Control": "private, no-store" });
+        }
+        let body: Record<string, unknown> | null = null;
+        try {
+          body = (await request.json()) as Record<string, unknown>;
+        } catch {
+          return jsonResponse({ ok: false, error: "Invalid JSON body." }, 400, { "Cache-Control": "private, no-store" });
+        }
+        const rawDomain = extractDomainInput(body);
+        const validated = normalizeAndValidateDomain(rawDomain);
+        if (!validated.ok) {
+          return jsonResponse({ ok: false, error: validated.error }, 400, { "Cache-Control": "private, no-store" });
+        }
+
+        const domainStub = env.AGENT_DO.getByName(validated.domain);
+        const stateRes = await domainStub.getDomainState(validated.domain);
+        let report = stateRes.ok ? stateRes.data.report : null;
+        let resources = stateRes.ok ? stateRes.data.resources : null;
+
+        if (!report || !resources) {
+          const audited = await auditDomain(validated.domain, { fetcher: probeFetcherFor(validated.domain) });
+          if (!audited.ok) return jsonResponse({ ok: false, error: audited.error }, audited.status, { "Cache-Control": "private, no-store" });
+          report = audited.report;
+          resources = audited.resources;
+          await domainStub.saveAudit(report, resources);
+        }
+
+        const existingToken = readWorkspaceSessionToken(request, url);
+        const wsToken = existingToken || crypto.randomUUID();
+        const ownerHash = await sha256Hex(wsToken);
+        const workspaceId = generateWorkspaceId();
+        const maxTurns = await resolveAdvisorMaxTurns(validated.domain);
+
+        const advisorStub = env.READINESS_ADVISOR.getByName(workspaceId);
+        const bootstrapped = await advisorStub.bootstrapWorkspace({
+          workspaceId,
+          ownerHash,
+          report,
+          resources,
+          isStaging: false,
+          maxTurns,
+        });
+
+        const headers: Record<string, string> = {
+          "Cache-Control": "private, no-store",
+          "Set-Cookie": buildWorkspaceSessionCookie(wsToken, url),
+        };
+        return jsonResponse({ ok: true, workspaceId, state: bootstrapped.state }, 200, headers);
+      }
+
+      if (method === "POST" && path === "/api/v1/audit/upload") {
+        const reqOrigin = request.headers.get("origin");
+        if (reqOrigin && reqOrigin !== url.origin) {
+          return jsonResponse({ ok: false, error: "Cross-origin upload blocked." }, 403, { "Cache-Control": "private, no-store" });
+        }
+        const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+        const lim = await env.AGENT_DO.getByName("__ratelimit__").consumeHourlyLimit(`upload:${ip}`, 10);
+        if (!lim.allowed) {
+          return jsonResponse({ ok: false, error: "Hourly staging upload limit (10/hr) reached. Try again later." }, 429, { "Cache-Control": "private, no-store" });
+        }
+
+        const rawBytes = await readBoundedBody(request, MAX_UPLOAD_BODY_BYTES);
+        if (!rawBytes) {
+          return jsonResponse({ ok: false, error: "Upload exceeds the 2 MB maximum request size." }, 413, { "Cache-Control": "private, no-store" });
+        }
+
+        const ct = (request.headers.get("content-type") || "").toLowerCase();
+        let domainInput = "";
+        let mergeWithLive = false;
+        const rawFiles: Array<{ name: string; bytes: Uint8Array; overridePath?: string }> = [];
+
+        if (ct.includes("multipart/form-data")) {
+          const syntheticReq = new Request(request.url, {
+            method: "POST",
+            headers: { "Content-Type": request.headers.get("content-type")! },
+            body: rawBytes,
+          });
+          let fd: FormData;
+          try {
+            fd = await syntheticReq.formData();
+          } catch {
+            return jsonResponse({ ok: false, error: "Malformed multipart/form-data upload." }, 400, { "Cache-Control": "private, no-store" });
+          }
+          domainInput = String(fd.get("domain") || "").trim();
+          mergeWithLive = fd.get("mergeWithLive") === "true" || fd.get("mergeWithLive") === "1";
+          let overrides: Record<string, string> = {};
+          const overridesRaw = fd.get("overrides");
+          if (typeof overridesRaw === "string" && overridesRaw.trim()) {
+            try {
+              const parsedOv = JSON.parse(overridesRaw);
+              if (parsedOv && typeof parsedOv === "object" && !Array.isArray(parsedOv)) {
+                overrides = parsedOv as Record<string, string>;
+              }
+            } catch {
+              // ignore invalid overrides JSON
+            }
+          }
+          for (const [, val] of fd.entries()) {
+            if (val instanceof File) {
+              const buf = new Uint8Array(await val.arrayBuffer());
+              rawFiles.push({ name: val.name, bytes: buf, overridePath: overrides[val.name] });
+            }
+          }
+        } else if (ct.includes("application/json")) {
+          let parsed: Record<string, unknown>;
+          try {
+            parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(rawBytes)) as Record<string, unknown>;
+          } catch {
+            return jsonResponse({ ok: false, error: "Invalid JSON upload payload." }, 400, { "Cache-Control": "private, no-store" });
+          }
+          domainInput = typeof parsed.domain === "string" ? parsed.domain.trim() : "";
+          mergeWithLive = parsed.mergeWithLive === true;
+          const filesArr = Array.isArray(parsed.files) ? parsed.files : [];
+          const enc = new TextEncoder();
+          for (const item of filesArr.slice(0, 12)) {
+            if (!item || typeof item !== "object") continue;
+            const rec = item as Record<string, unknown>;
+            const name = typeof rec.name === "string" ? rec.name.trim() : "";
+            const content = typeof rec.content === "string" ? rec.content : "";
+            const overridePath = typeof rec.overridePath === "string" ? rec.overridePath : undefined;
+            if (!name) continue;
+            rawFiles.push({ name, bytes: enc.encode(content), overridePath });
+          }
+        } else {
+          return jsonResponse({ ok: false, error: "Send multipart/form-data or application/json." }, 415, { "Cache-Control": "private, no-store" });
+        }
+
+        const stagingResult = await evaluateStagingUpload({
+          domainInput,
+          mergeWithLive,
+          rawFiles,
+          fetcher: domainInput ? probeFetcherFor(domainInput) : fetch,
+        });
+
+        if (!stagingResult.ok) {
+          return jsonResponse({ ok: false, error: stagingResult.error }, stagingResult.status, {
+            "Cache-Control": "private, no-store",
+          });
+        }
+
+        const existingToken = readWorkspaceSessionToken(request, url);
+        const wsToken = existingToken || crypto.randomUUID();
+        const ownerHash = await sha256Hex(wsToken);
+        const workspaceId = generateWorkspaceId();
+        const maxTurns = await resolveAdvisorMaxTurns(stagingResult.domain);
+
+        const advisorStub = env.READINESS_ADVISOR.getByName(workspaceId);
+        const bootstrapped = await advisorStub.bootstrapWorkspace({
+          workspaceId,
+          ownerHash,
+          report: stagingResult.report,
+          resources: stagingResult.resources,
+          isStaging: true,
+          maxTurns,
+        });
+
+        const headers: Record<string, string> = {
+          "Cache-Control": "private, no-store",
+          "Set-Cookie": buildWorkspaceSessionCookie(wsToken, url),
+        };
+        return jsonResponse(
+          {
+            ok: true,
+            workspaceId,
+            isStaging: true,
+            mergedWithLive: stagingResult.mergedWithLive,
+            report: stagingResult.report,
+            projectedScore: bootstrapped.state.projectedScore,
+            state: bootstrapped.state,
+            uploadedFiles: stagingResult.uploadedFiles,
+            warnings: stagingResult.warnings,
+          },
+          200,
+          headers,
+        );
+      }
+
+      const wsDeleteMatch = method === "DELETE" ? /^\/api\/v1\/workspace\/(ws_[a-f0-9]{32})$/.exec(path) : null;
+      if (wsDeleteMatch) {
+        if (request.headers.get("origin") !== url.origin) {
+          return jsonResponse({ ok: false, error: "Forbidden origin." }, 403, { "Cache-Control": "private, no-store" });
+        }
+        const wsToken = readWorkspaceSessionToken(request, url);
+        if (!wsToken) return jsonResponse({ ok: false, error: "Unauthorized." }, 403, { "Cache-Control": "private, no-store" });
+        const res = await env.READINESS_ADVISOR.getByName(wsDeleteMatch[1]).deleteWorkspace(await sha256Hex(wsToken));
+        return jsonResponse({ ok: res.ok }, res.status, { "Cache-Control": "private, no-store" });
+      }
+
+      const wsExportMatch =
+        method === "GET"
+          ? /^\/api\/v1\/workspace\/(ws_[a-f0-9]{32})\/export\/(dossier\.html|audit-workbook\.xlsx|preview-kit\.zip|kit\.zip)$/.exec(path)
+          : null;
+      if (wsExportMatch) {
+        const [, wsId, artifactName] = wsExportMatch;
+        const wsToken = readWorkspaceSessionToken(request, url);
+        if (!wsToken) {
+          return jsonResponse({ ok: false, error: "Workspace session required." }, 403, { "Cache-Control": "private, no-store" });
+        }
+        const ownerHash = await sha256Hex(wsToken);
+        const snap = await env.READINESS_ADVISOR.getByName(wsId).getExportSnapshot(ownerHash);
+        if (!snap.ok) {
+          return jsonResponse({ ok: false, error: snap.error }, snap.status, { "Cache-Control": "private, no-store" });
+        }
+
+        const artifacts = buildWorkspaceArtifacts({
+          report: snap.report,
+          resources: snap.resources,
+          curation: snap.curation,
+          appOrigin,
+          revision: snap.revision,
+        });
+
+        const safeDomain = snap.domain.replace(/[^a-z0-9.-]/gi, "_");
+
+        if (artifactName === "dossier.html") {
+          return new Response(artifacts.dossierHtml, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Content-Security-Policy": DOSSIER_HTTP_CSP,
+              "X-Content-Type-Options": "nosniff",
+              "Referrer-Policy": "no-referrer",
+              "Cache-Control": "private, no-store",
+              "Content-Disposition": `attachment; filename="${safeDomain}-readiness-dossier.html"`,
+            },
+          });
+        }
+
+        if (artifactName === "audit-workbook.xlsx") {
+          const xlsxBytes = buildAuditWorkbookXlsx(snap.report, artifacts);
+          return new Response(new Uint8Array(xlsxBytes), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              "X-Content-Type-Options": "nosniff",
+              "Cache-Control": "private, no-store",
+              "Content-Disposition": `attachment; filename="${safeDomain}-audit-workbook.xlsx"`,
+            },
+          });
+        }
+
+        if (artifactName === "preview-kit.zip") {
+          const previewZip = buildPreviewKitZip(artifacts);
+          return new Response(new Uint8Array(previewZip), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/zip",
+              "X-Content-Type-Options": "nosniff",
+              "Cache-Control": "private, no-store",
+              "Content-Disposition": `attachment; filename="${safeDomain}-preview-kit.zip"`,
+            },
+          });
+        }
+
+        // Complete Production Deployment Kit (.zip) — read-only entitlement check (never claims unassigned Fix-Packs on GET/HEAD!)
+        let entitled = false;
+        const proSessionCookie = request.headers.get("cookie")?.match(/(?:^|;\s*)__Host-agentready=([a-f0-9-]{36})(?:;|$)/)?.[1];
+        if (bearer) {
+          const check = await billing().verifyLicenseKey(bearer, snap.domain);
+          if (check.ok && check.data.valid) entitled = true;
+        } else if (proSessionCookie) {
+          entitled = await billing().hasProSession(proSessionCookie, snap.domain);
+        }
+        if (!entitled && session) {
+          const purchaseOwner = await sha256Hex(session);
+          const { domains } = await billing().purchases(purchaseOwner);
+          if (domains.includes(snap.domain)) {
+            entitled = true;
+          }
+        }
+
+        if (!entitled) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "A paid Fix-Pack ($19 one-time) bound to this domain or an AgentReady Pro license is required for the complete production Deployment Kit.",
+              upgradeUrl: packOffer().checkoutUrl,
+              purchasesUrl: `${origin}/purchases`,
+              previewUrl: `/api/v1/workspace/${wsId}/export/preview-kit.zip`,
+            },
+            403,
+            { "Cache-Control": "private, no-store" },
+          );
+        }
+
+        const prodZip = buildProductionKitZip(artifacts);
+        return new Response(new Uint8Array(prodZip), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/zip",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": `attachment; filename="${safeDomain}-deployment-kit.zip"`,
+          },
+        });
+      }
+
+      return jsonResponse({ ok: false, error: `Route ${method} ${path} not found.` }, 404, { "Cache-Control": "private, no-store" });
+    } catch {
+      return jsonResponse({ ok: false, error: "Private workspace operation failed." }, 500, { "Cache-Control": "private, no-store" });
+    }
   }
 
   try {
@@ -1878,7 +2311,7 @@ async function routeRequest(
       }
 
       if (pack) {
-        const download = fixPack(compiled.bundle);
+        const download = fixPack(compiled.bundle, { report: compiled.report, resources: compiled.resources });
         // Claim only after generating the archive. Concurrent claims serialize in the billing DO.
         const domain = compiled.report.domain;
         if (!(await billing().purchases(owner, domain)).domains.includes(domain)) return paymentRequired();
@@ -2171,8 +2604,16 @@ async function routeRequest(
       return htmlResponse(renderLegalPage({ appOrigin, polarCheckoutUrl, kind: "terms" }));
     }
 
-    // Delegate static asset paths if reached inside Worker
-    if (method === "GET" && env.ASSETS && (path === "/logo.png" || path === "/favicon.png")) {
+    // Delegate approved static asset paths if reached inside Worker
+    if (
+      method === "GET" &&
+      env.ASSETS &&
+      (path === "/logo.png" ||
+        path === "/favicon.png" ||
+        path === "/assets/advisor-chat.js" ||
+        path === "/assets/advisor-chat.css" ||
+        path === "/assets/home-app.js")
+    ) {
       return env.ASSETS.fetch(request);
     }
 

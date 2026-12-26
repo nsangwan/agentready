@@ -180,6 +180,19 @@ dialog.wise-dialog::backdrop{background:rgba(8,21,33,.55)}
 .wise-hp{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}
 .wise-status{font-size:.88rem;font-weight:600;margin-top:.25rem}
 .wise-status a{color:inherit;text-decoration:underline}
+.upload-disclosure{margin-top:.85rem;padding-top:.75rem;border-top:1px solid var(--bezel-line);font-size:.86rem;color:var(--bezel-muted)}
+.upload-disclosure summary{cursor:pointer;color:#E2E8F0;font-weight:600;list-style:revert}
+.upload-disclosure summary:hover{color:var(--cyan)}
+.upload-panel{margin-top:.75rem;display:grid;gap:.7rem;background:rgba(6,16,26,.7);padding:.85rem;border-radius:10px;border:1px solid var(--bezel-line)}
+.dropzone-label{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.3rem;padding:1rem;border:1.5px dashed #38BDF8;border-radius:9px;background:rgba(14,32,51,.65);color:#F1F5F9;cursor:pointer;text-align:center}
+.dropzone-label:hover{background:rgba(14,32,51,.95)}
+.dropzone-label input[type="file"]{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+.upload-row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+.upload-row input[type="text"]{flex:1 1 200px;min-height:38px;padding:0 .75rem;border-radius:7px;border:1px solid #334E68;background:#FFFFFF;color:var(--ink);font-size:.9rem}
+.upload-file-list{display:grid;gap:.4rem;font-size:.82rem}
+.upload-file-item{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap;padding:.45rem .6rem;border-radius:7px;background:rgba(14,32,51,.85);border:1px solid var(--bezel-line);color:#E2E8F0}
+.upload-file-item select{padding:.25rem .45rem;border-radius:6px;border:1px solid #334E68;background:#FFFFFF;color:var(--ink);font-size:.8rem}
+.advisor-bar{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;margin-top:1rem;padding:.85rem 1rem;border-radius:10px;background:#F8FAFC;border:1px solid var(--line)}
 @media(max-width:600px){.wise-row{grid-template-columns:1fr}}
 `;
 
@@ -245,6 +258,7 @@ export function renderLayout(opts: LayoutOptions): string {
   <style>${COMPACT_CSS.replace(/^[ \t]+/gm, "").replace(/\n+/g, "")}</style>
   <script type="application/ld+json">${JSON.stringify(jsonLdObj)}</script>
   <script defer src="https://ops.pistacks.com/beacon.js" data-app="agentready"></script>
+  <script defer src="/assets/home-app.js?v=1"></script>
 </head>
 <body>
   <header class="hdr">
@@ -774,6 +788,24 @@ export function renderHomePage(opts: {
               <span>Live presets:</span>
               ${sampleButtons}
             </div>
+            <details id="staging-upload-details" class="upload-disclosure">
+              <summary>Audit local or staging files (robots.txt, sitemap.xml, openapi.yaml, HTML, or .zip)</summary>
+              <div class="upload-panel">
+                <label class="dropzone-label" for="staging-file-input">
+                  <strong>Choose files or drop a staging bundle</strong>
+                  <span>Up to 10 files (250 KB each, 2 MB total) — stays private, never added to the public leaderboard.</span>
+                  <input id="staging-file-input" type="file" multiple accept=".txt,.xml,.json,.yaml,.yml,.html,.htm,.md,.zip">
+                </label>
+                <div id="upload-preview-list" class="upload-file-list"></div>
+                <div class="upload-row">
+                  <input id="staging-domain-input" type="text" placeholder="Optional target domain (e.g. docs.acme.io)">
+                  <label style="display:inline-flex;align-items:center;gap:.35rem;color:#E2E8F0;cursor:pointer">
+                    <input id="staging-merge-checkbox" type="checkbox"> Merge with live site
+                  </label>
+                  <button type="button" id="staging-upload-btn" class="btn btn-sig">Run Staging Audit</button>
+                </div>
+              </div>
+            </details>
             <div id="audit-status" aria-live="polite"></div>
           </div>
         </div>
@@ -945,6 +977,13 @@ export function renderHomePage(opts: {
                 html += '<p><strong>' + esc(rule.id) + ' · ' + esc(rule.status) + '</strong> ' + esc(rule.evidence) + '</p>';
               }
             });
+            html += '<div class="advisor-bar">';
+            html += '<button type="button" class="btn btn-ink" id="open-advisor-btn">Open Readiness Engineer Chat</button>';
+            html += '<button type="button" class="btn btn-sec" data-quick-export="dossier.html">Executive Dossier (.html)</button>';
+            html += '<button type="button" class="btn btn-sec" data-quick-export="audit-workbook.xlsx">25-Rule Workbook (.xlsx)</button>';
+            html += '<button type="button" class="btn btn-sec" data-quick-export="preview-kit.zip">Preview Diff Kit (.zip)</button>';
+            html += '</div>';
+            html += '<div id="home-advisor-mount"></div>';
             if (bun) {
               html += '<div class="diff-banner num" style="margin-top:1rem">';
               html += '<div><strong>Verified Before &rarr; After Diff:</strong> <strong>' + bun.beforeScore + '/100 (' + esc(bun.beforeGrade) + ')</strong> &rarr; <strong>' + bun.afterScore + '/100 (' + esc(bun.afterGrade) + ')</strong> (+' + bun.scoreDelta + ' pts verified across all 25 rules)</div>';
@@ -954,12 +993,53 @@ export function renderHomePage(opts: {
               html += '<div style="margin-top:1rem"><h3 style="font-size:1rem">Verified /.well-known/mcp.json + Hosted Bridge (' + esc(bun.hostedMcpEndpoint) + ')</h3><pre id="wb-mcp">' + esc(bun.mcpManifestJson) + '</pre></div>';
             } else {
               html += '<div style="display:flex;gap:.65rem;flex-wrap:wrap;margin-top:1rem">';
-              html += '<a class="btn btn-ink" href="' + scorecardUrl + '">Open Permanent 25-Rule Scorecard</a>';
-              html += '<button type="button" class="btn btn-sig" id="inline-compile-btn">Generate Verified llms.txt &amp; Hosted MCP Bridge</button>';
+              if (!data.isStaging) {
+                html += '<a class="btn btn-ink" href="' + scorecardUrl + '">Open Permanent 25-Rule Scorecard</a>';
+                html += '<button type="button" class="btn btn-sig" id="inline-compile-btn">Generate Verified llms.txt &amp; Hosted MCP Bridge</button>';
+              }
               html += '</div>';
             }
             html += '</section>';
             mount.innerHTML = html;
+            var activeWsId = data.workspaceId || null;
+            var activeWsState = data.state || null;
+            var advisorMount = document.getElementById("home-advisor-mount");
+            var openAdvBtn = document.getElementById("open-advisor-btn");
+            if (openAdvBtn && advisorMount) {
+              openAdvBtn.addEventListener("click", async function() {
+                openAdvBtn.disabled = true;
+                var loaded = await window.__loadAdvisorIsland(advisorMount, rep.domain, activeWsId, activeWsState);
+                if (loaded && loaded.workspaceId) {
+                  activeWsId = loaded.workspaceId;
+                  activeWsState = loaded.state;
+                }
+              });
+            }
+            mount.querySelectorAll("[data-quick-export]").forEach(function(btn) {
+              btn.addEventListener("click", async function() {
+                var artifact = btn.getAttribute("data-quick-export");
+                btn.disabled = true;
+                try {
+                  if (!activeWsId) {
+                    var wsRes = await fetch("/api/v1/workspace", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ domain: rep.domain })
+                    });
+                    var wsData = await wsRes.json();
+                    if (wsRes.ok && wsData.ok) {
+                      activeWsId = wsData.workspaceId;
+                      activeWsState = wsData.state;
+                    }
+                  }
+                  if (activeWsId) {
+                    location.assign("/api/v1/workspace/" + activeWsId + "/export/" + artifact);
+                  }
+                } finally {
+                  btn.disabled = false;
+                }
+              });
+            });
             var panel = document.getElementById("pro-template").content.cloneNode(true);
             panel.querySelector("[data-domain]").textContent = rep.domain;
             panel.querySelector("[data-bridge]").textContent += rep.domain;
@@ -1117,6 +1197,13 @@ export function renderAuditScorecardPage(opts: {
         </div>
       </div>
       ${packPanel()}
+      <div class="advisor-bar">
+        <button type="button" class="btn btn-ink" id="scorecard-open-advisor">Open Readiness Engineer Chat</button>
+        <button type="button" class="btn btn-sec" data-scorecard-export="dossier.html">Executive Dossier (.html)</button>
+        <button type="button" class="btn btn-sec" data-scorecard-export="audit-workbook.xlsx">25-Rule Workbook (.xlsx)</button>
+        <button type="button" class="btn btn-sec" data-scorecard-export="preview-kit.zip">Preview Diff Kit (.zip)</button>
+      </div>
+      <div id="scorecard-advisor-mount"></div>
       <div class="grid-5" style="margin-top:1.25rem">
         ${pillarCards}
       </div>
@@ -1181,6 +1268,48 @@ export function renderAuditScorecardPage(opts: {
         var compileBtn = document.getElementById("scorecard-compile-btn");
         var reauditBtn = document.getElementById("reaudit-btn");
         var feedback = document.getElementById("compile-feedback");
+        var openAdvisorBtn = document.getElementById("scorecard-open-advisor");
+        var advisorMount = document.getElementById("scorecard-advisor-mount");
+        var savedWs = null;
+        try { savedWs = JSON.parse(sessionStorage.getItem("ar_ws_live_" + domain) || "null"); } catch {}
+
+        if (openAdvisorBtn && advisorMount) {
+          if (savedWs && savedWs.workspaceId) {
+            openAdvisorBtn.textContent = "Resume Readiness Engineer Chat";
+          }
+          openAdvisorBtn.addEventListener("click", async function() {
+            openAdvisorBtn.disabled = true;
+            var loaded = await window.__loadAdvisorIsland(advisorMount, domain, savedWs && savedWs.workspaceId, savedWs && savedWs.state);
+            if (loaded && loaded.workspaceId) {
+              savedWs = loaded;
+            }
+          });
+        }
+        document.querySelectorAll("[data-scorecard-export]").forEach(function(btn) {
+          btn.addEventListener("click", async function() {
+            var artifact = btn.getAttribute("data-scorecard-export");
+            btn.disabled = true;
+            try {
+              var wsId = savedWs && savedWs.workspaceId;
+              if (!wsId) {
+                var wsRes = await fetch("/api/v1/workspace", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ domain: domain })
+                });
+                var wsData = await wsRes.json();
+                if (wsRes.ok && wsData.ok) {
+                  wsId = wsData.workspaceId;
+                  savedWs = { workspaceId: wsId, state: wsData.state };
+                  try { sessionStorage.setItem("ar_ws_live_" + domain, JSON.stringify(savedWs)); } catch {}
+                }
+              }
+              if (wsId) location.assign("/api/v1/workspace/" + wsId + "/export/" + artifact);
+            } finally {
+              btn.disabled = false;
+            }
+          });
+        });
 
         if (compileBtn) {
           compileBtn.addEventListener("click", async function() {

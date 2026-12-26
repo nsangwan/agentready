@@ -4,6 +4,7 @@
   "account_id": "ebab7ac149fc15a373ae1a6a7043f8c8",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
   "routes": [
     {
       "pattern": "agentready.pistacks.com",
@@ -52,6 +53,10 @@
       {
         "name": "AGENT_DO",
         "class_name": "AgentReadyDO"
+      },
+      {
+        "name": "READINESS_ADVISOR",
+        "class_name": "ReadinessAdvisorAgent"
       }
     ]
   },
@@ -59,6 +64,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["AgentReadyDO"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["ReadinessAdvisorAgent"]
     }
   ],
   "vars": {

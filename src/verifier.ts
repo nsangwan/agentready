@@ -1,7 +1,16 @@
+import { parseOpenApiDocument } from "./openapi";
+import {
+  buildBotAccessMatrix,
+  isBotAllowedPath,
+  isBotAllowedRoot,
+  parseRobotsTxt,
+} from "./robots";
 import type {
   AuditReport,
+  DiagnosticConfidence,
   ExtractedDomainSignals,
   ExtractedLink,
+  FetchClassification,
   FetchDiagnostic,
   FetchedResource,
   Grade,
@@ -10,7 +19,10 @@ import type {
   PillarSummary,
   ResourceMap,
   RuleResult,
+  SitemapCoverage,
 } from "./types";
+
+export { buildBotAccessMatrix, isBotAllowedPath, isBotAllowedRoot, parseRobotsTxt };
 
 export const AUDIT_PATHS = [
   "/",
@@ -22,6 +34,22 @@ export const AUDIT_PATHS = [
   "/openapi.json",
   "/.well-known/security.txt",
 ] as const;
+
+export const EXTENDED_DISCOVERY_PATHS = [
+  "/llms-full.txt",
+  "/.well-known/agent.json",
+] as const;
+
+export const APPROVED_SELF_AUDIT_PATHS = new Set<string>([
+  ...AUDIT_PATHS,
+  ...EXTENDED_DISCOVERY_PATHS,
+  "/openapi.yaml",
+  "/swagger.yaml",
+]);
+
+const MAX_AUDIT_REQUESTS = 14;
+const MAX_CUMULATIVE_AUDIT_BYTES = 2_500_000;
+const AUDIT_DEADLINE_MS = 10_000;
 
 export const FETCH_TIMEOUT_MS = 6_000;
 export const MAX_RESOURCE_BYTES = 250 * 1024; // 250 KB
@@ -419,7 +447,11 @@ export function normalizeAndValidateDomain(
   };
 }
 
-function validateRedirectUrl(target: URL): { ok: true } | { ok: false; error: string } {
+function validateRedirectUrl(
+  target: URL,
+  sourceUrl?: URL,
+  requiredOrigin?: string,
+): { ok: true } | { ok: false; error: string } {
   if (target.protocol !== "https:" && target.protocol !== "http:") {
     return { ok: false, error: "Blocked redirect to non-HTTP(S) scheme." };
   }
@@ -433,7 +465,95 @@ function validateRedirectUrl(target: URL): { ok: true } | { ok: false; error: st
   if (!hostCheck.ok) {
     return { ok: false, error: `Blocked unsafe redirect target: ${hostCheck.error}` };
   }
+  if (sourceUrl && sourceUrl.protocol === "https:" && target.protocol === "http:") {
+    return { ok: false, error: "Blocked HTTPS-to-HTTP protocol downgrade." };
+  }
+  if (requiredOrigin && target.origin.toLowerCase() !== requiredOrigin.toLowerCase()) {
+    return { ok: false, error: `Blocked cross-origin redirect to ${target.origin} (expected ${requiredOrigin}).` };
+  }
   return { ok: true };
+}
+
+function classifyFetchedResource(
+  path: string,
+  status: number,
+  contentType: string,
+  body: string,
+  headers: Headers,
+): { classification: FetchClassification; confidence: DiagnosticConfidence; diagnosticEvidence: string } {
+  const sample = body.slice(0, 4096);
+  const lowerSample = sample.toLowerCase();
+  const cfMitigated = (headers.get("cf-mitigated") || "").toLowerCase();
+  const serverHdr = (headers.get("server") || "").toLowerCase();
+
+  if (status === 429) {
+    return {
+      classification: "rate_limited",
+      confidence: "high",
+      diagnosticEvidence: "HTTP 429 Too Many Requests returned by origin or edge rate limiter.",
+    };
+  }
+
+  const hasChallengeMarkers =
+    cfMitigated.includes("challenge") ||
+    /just a moment|attention required|verify you are human|cf-browser-verification|captcha|access denied.*ray id|vercel security checkpoint/i.test(sample);
+
+  if ((status === 403 || status === 503 || status === 200) && hasChallengeMarkers) {
+    return {
+      classification: "challenge_page",
+      confidence: cfMitigated.includes("challenge") || status === 403 || status === 503 ? "high" : "medium",
+      diagnosticEvidence: `Bot/WAF challenge signature detected (HTTP ${status}${serverHdr ? `, server: ${serverHdr}` : ""}).`,
+    };
+  }
+
+  if (status === 403 || status === 401) {
+    return {
+      classification: "access_denied",
+      confidence: "high",
+      diagnosticEvidence: `Origin returned HTTP ${status} access denied to unauthenticated crawler.`,
+    };
+  }
+
+  if (status === 404 || status === 410) {
+    return {
+      classification: "not_found",
+      confidence: "high",
+      diagnosticEvidence: `HTTP ${status} not found.`,
+    };
+  }
+
+  if (status >= 200 && status < 300) {
+    if (path !== "/" && isHtmlPayload(body, contentType)) {
+      return {
+        classification: "soft_404",
+        confidence: "high",
+        diagnosticEvidence: `Non-HTML endpoint ${path} returned HTML payload (likely SPA fallback router).`,
+      };
+    }
+    if (path === "/" && isHtmlPayload(body, contentType)) {
+      const hasSpaRoot = /<div\s+id=["'](?:root|app|__next|__nuxt)["'][^>]*>\s*<\/div>/i.test(body);
+      const scriptCount = (body.match(/<script\b/gi) || []).length;
+      const visLen = extractVisibleText(body).length;
+      if ((hasSpaRoot && visLen < 200) || (visLen < 120 && scriptCount >= 3) || lowerSample.includes("enable javascript to run this app")) {
+        return {
+          classification: "csr_shell",
+          confidence: hasSpaRoot ? "high" : "medium",
+          diagnosticEvidence: `Root HTML appears to be a client-rendered shell (${visLen} visible chars, ${scriptCount} script tags).`,
+        };
+      }
+    }
+    return {
+      classification: "ok",
+      confidence: "high",
+      diagnosticEvidence: `HTTP ${status} valid response.`,
+    };
+  }
+
+  return {
+    classification: "network_error",
+    confidence: "medium",
+    diagnosticEvidence: `Unexpected HTTP status ${status}.`,
+  };
 }
 
 async function readBodyBounded(
@@ -484,22 +604,120 @@ async function readBodyBounded(
   };
 }
 
+export type AuditBudget = {
+  remainingRequests: number;
+  remainingBytes: number;
+  deadlineMs: number;
+};
+
 export async function fetchResourceSafe(
   originUrl: string,
   path: string,
   fetcher: typeof fetch = fetch,
   timeoutMs: number = FETCH_TIMEOUT_MS,
+  options?: { requiredOrigin?: string; maxBytes?: number; budget?: AuditBudget },
 ): Promise<FetchedResource> {
   const startedAt = Date.now();
-  const initialUrl = `${originUrl}${path}`;
+  const budget = options?.budget;
+  let initialParsed: URL;
+  try {
+    initialParsed = new URL(path, originUrl);
+  } catch {
+    return {
+      path,
+      url: `${originUrl}${path}`,
+      ok: false,
+      status: 0,
+      contentType: "",
+      corsOrigin: null,
+      body: "",
+      byteLength: 0,
+      truncated: false,
+      durationMs: 0,
+      error: "Malformed resource URL.",
+      classification: "network_error",
+      confidence: "high",
+      provenance: "live",
+    };
+  }
+
+  const initialCheck = validateRedirectUrl(initialParsed, undefined, options?.requiredOrigin);
+  if (!initialCheck.ok) {
+    return {
+      path,
+      url: initialParsed.toString(),
+      ok: false,
+      status: 0,
+      contentType: "",
+      corsOrigin: null,
+      body: "",
+      byteLength: 0,
+      truncated: false,
+      durationMs: 0,
+      error: initialCheck.error,
+      classification: "network_error",
+      confidence: "high",
+      provenance: "live",
+    };
+  }
+
+  const effectiveTimeout = budget
+    ? Math.max(100, Math.min(timeoutMs, budget.deadlineMs - Date.now()))
+    : timeoutMs;
+
+  if (budget && Date.now() >= budget.deadlineMs) {
+    return {
+      path,
+      url: initialParsed.toString(),
+      ok: false,
+      status: 0,
+      contentType: "",
+      corsOrigin: null,
+      body: "",
+      byteLength: 0,
+      truncated: false,
+      durationMs: 0,
+      error: "Audit deadline exceeded.",
+      classification: "timeout",
+      confidence: "high",
+      provenance: "live",
+    };
+  }
+
+  const initialUrl = initialParsed.toString();
+  const redirectChain: string[] = [];
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort("timeout"), timeoutMs);
+  const timer = setTimeout(() => controller.abort("timeout"), effectiveTimeout);
 
   try {
+    let currentParsed = initialParsed;
     let currentUrl = initialUrl;
     let response: Response | null = null;
 
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+      if (budget) {
+        if (budget.remainingRequests <= 0) {
+          return {
+            path,
+            url: currentUrl,
+            finalUrl: currentUrl,
+            ...(redirectChain.length ? { redirectChain } : {}),
+            ok: false,
+            status: 0,
+            contentType: "",
+            corsOrigin: null,
+            body: "",
+            byteLength: 0,
+            truncated: false,
+            durationMs: Date.now() - startedAt,
+            error: "Audit request budget exhausted.",
+            classification: "network_error",
+            confidence: "high",
+            provenance: "live",
+          };
+        }
+        budget.remainingRequests--;
+      }
       const acceptHeader =
         path === "/"
           ? "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"
@@ -507,7 +725,9 @@ export async function fetchResourceSafe(
             ? "application/json,text/plain;q=0.8,*/*;q=0.5"
             : path.endsWith(".xml")
               ? "application/xml,text/xml;q=0.9,*/*;q=0.5"
-              : "text/markdown,text/plain;q=0.9,*/*;q=0.5";
+              : path.endsWith(".yaml") || path.endsWith(".yml")
+                ? "application/yaml,text/yaml,text/plain;q=0.9,*/*;q=0.5"
+                : "text/markdown,text/plain;q=0.9,*/*;q=0.5";
 
       const res = await fetcher(currentUrl, {
         method: "GET",
@@ -530,6 +750,8 @@ export async function fetchResourceSafe(
           return {
             path,
             url: currentUrl,
+            finalUrl: currentUrl,
+            redirectChain,
             ok: false,
             status: res.status,
             contentType: "",
@@ -539,6 +761,10 @@ export async function fetchResourceSafe(
             truncated: false,
             durationMs: Date.now() - startedAt,
             error: "Exceeded maximum redirect hops (4).",
+            classification: "redirect_loop",
+            confidence: "high",
+            diagnosticEvidence: `Stopped after ${MAX_REDIRECT_HOPS} redirect hops.`,
+            provenance: "live",
           };
         }
         let nextTarget: URL;
@@ -548,6 +774,8 @@ export async function fetchResourceSafe(
           return {
             path,
             url: currentUrl,
+            finalUrl: currentUrl,
+            redirectChain,
             ok: false,
             status: res.status,
             contentType: "",
@@ -557,13 +785,18 @@ export async function fetchResourceSafe(
             truncated: false,
             durationMs: Date.now() - startedAt,
             error: "Malformed redirect Location header.",
+            classification: "network_error",
+            confidence: "high",
+            provenance: "live",
           };
         }
-        const redirectCheck = validateRedirectUrl(nextTarget);
+        const redirectCheck = validateRedirectUrl(nextTarget, currentParsed, options?.requiredOrigin);
         if (!redirectCheck.ok) {
           return {
             path,
             url: currentUrl,
+            finalUrl: currentUrl,
+            redirectChain,
             ok: false,
             status: 0,
             contentType: "",
@@ -573,8 +806,13 @@ export async function fetchResourceSafe(
             truncated: false,
             durationMs: Date.now() - startedAt,
             error: redirectCheck.error,
+            classification: "network_error",
+            confidence: "high",
+            provenance: "live",
           };
         }
+        redirectChain.push(`${res.status} -> ${nextTarget.origin}${nextTarget.pathname}`);
+        currentParsed = nextTarget;
         currentUrl = nextTarget.toString();
         continue;
       }
@@ -587,6 +825,8 @@ export async function fetchResourceSafe(
       return {
         path,
         url: initialUrl,
+        finalUrl: currentUrl,
+        redirectChain,
         ok: false,
         status: 0,
         contentType: "",
@@ -596,16 +836,28 @@ export async function fetchResourceSafe(
         truncated: false,
         durationMs: Date.now() - startedAt,
         error: "No HTTP response received.",
+        classification: "network_error",
+        confidence: "high",
+        provenance: "live",
       };
     }
 
     const contentType = (response.headers.get("content-type") || "").toLowerCase();
     const corsOrigin = response.headers.get("access-control-allow-origin");
-    const bounded = await readBodyBounded(response, MAX_RESOURCE_BYTES);
+    const allowedBytes = budget
+      ? Math.max(0, Math.min(options?.maxBytes ?? MAX_RESOURCE_BYTES, MAX_RESOURCE_BYTES, budget.remainingBytes))
+      : Math.min(options?.maxBytes ?? MAX_RESOURCE_BYTES, MAX_RESOURCE_BYTES);
+    const bounded = await readBodyBounded(response, allowedBytes);
+    if (budget) {
+      budget.remainingBytes = Math.max(0, budget.remainingBytes - bounded.byteLength);
+    }
+    const diag = classifyFetchedResource(path, response.status, contentType, bounded.text, response.headers);
 
     return {
       path,
       url: currentUrl,
+      finalUrl: currentUrl,
+      ...(redirectChain.length > 0 ? { redirectChain } : {}),
       ok: response.status >= 200 && response.status < 300,
       status: response.status,
       contentType,
@@ -614,6 +866,10 @@ export async function fetchResourceSafe(
       byteLength: bounded.byteLength,
       truncated: bounded.truncated,
       durationMs: Date.now() - startedAt,
+      classification: diag.classification,
+      confidence: diag.confidence,
+      diagnosticEvidence: diag.diagnosticEvidence,
+      provenance: "live",
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -621,6 +877,8 @@ export async function fetchResourceSafe(
     return {
       path,
       url: initialUrl,
+      finalUrl: initialUrl,
+      ...(redirectChain.length > 0 ? { redirectChain } : {}),
       ok: false,
       status: 0,
       contentType: "",
@@ -630,23 +888,141 @@ export async function fetchResourceSafe(
       truncated: false,
       durationMs: Date.now() - startedAt,
       error: timedOut ? `Timed out after ${timeoutMs}ms` : msg,
+      classification: timedOut ? "timeout" : "network_error",
+      confidence: "high",
+      diagnosticEvidence: timedOut ? `Request aborted after ${timeoutMs}ms timeout.` : msg,
+      provenance: "live",
     };
   } finally {
     clearTimeout(timer);
   }
 }
 
+function isApprovedDiscoveryOrigin(candidate: URL, approvedOrigins: Set<string>): boolean {
+  return approvedOrigins.has(candidate.origin.toLowerCase());
+}
+
 export async function fetchDomainResources(
   originUrl: string,
   fetcher: typeof fetch = fetch,
 ): Promise<ResourceMap> {
+  const budget: AuditBudget = {
+    remainingRequests: MAX_AUDIT_REQUESTS,
+    remainingBytes: MAX_CUMULATIVE_AUDIT_BYTES,
+    deadlineMs: Date.now() + AUDIT_DEADLINE_MS,
+  };
+  const basePaths = [...AUDIT_PATHS, ...EXTENDED_DISCOVERY_PATHS];
+  // Cap per-request bytes during concurrent fan-out so 10 concurrent reads can never exceed MAX_CUMULATIVE_AUDIT_BYTES
+  const initialPerReqCap = Math.min(MAX_RESOURCE_BYTES, Math.floor(MAX_CUMULATIVE_AUDIT_BYTES / basePaths.length));
+
   const results = await Promise.all(
-    AUDIT_PATHS.map((path) => fetchResourceSafe(originUrl, path, fetcher)),
+    basePaths.map((path) => fetchResourceSafe(originUrl, path, fetcher, FETCH_TIMEOUT_MS, { maxBytes: initialPerReqCap, budget })),
   );
   const map: ResourceMap = {};
   for (const res of results) {
     map[res.path] = res;
   }
+
+  // Establish approved origins (initial origin + canonical apex<->www redirect on "/")
+  const approvedOrigins = new Set<string>([originUrl.toLowerCase()]);
+  const homeFinal = map["/"]?.finalUrl;
+  if (homeFinal) {
+    try {
+      const origHost = new URL(originUrl).hostname.toLowerCase();
+      const finalUrl = new URL(homeFinal);
+      const finalHost = finalUrl.hostname.toLowerCase();
+      if (
+        finalUrl.protocol === "https:" &&
+        (finalHost === origHost || finalHost === `www.${origHost}` || `www.${finalHost}` === origHost)
+      ) {
+        approvedOrigins.add(finalUrl.origin.toLowerCase());
+      }
+    } catch {
+      // keep initial origin
+    }
+  }
+
+  const canFetchMore = () =>
+    budget.remainingRequests > 0 &&
+    budget.remainingBytes > 1024 &&
+    Date.now() < budget.deadlineMs - 400;
+
+  // 1. Conditional OpenAPI YAML fallback when /openapi.json is not a valid OpenAPI spec
+  const oaJsonRes = map["/openapi.json"];
+  const oaJsonValid =
+    Boolean(oaJsonRes?.ok && !isHtmlPayload(oaJsonRes.body, oaJsonRes.contentType)) &&
+    parseOpenApiDocument(oaJsonRes.body, oaJsonRes.contentType, "/openapi.json").valid;
+
+  if (!oaJsonValid && canFetchMore()) {
+    for (const yamlPath of ["/openapi.yaml", "/swagger.yaml"] as const) {
+      if (!canFetchMore()) break;
+      const yamlRes = await fetchResourceSafe(originUrl, yamlPath, fetcher, FETCH_TIMEOUT_MS, {
+        requiredOrigin: originUrl,
+        budget,
+      });
+      if (yamlRes.ok && !isHtmlPayload(yamlRes.body, yamlRes.contentType)) {
+        map[yamlPath] = yamlRes;
+        if (parseOpenApiDocument(yamlRes.body, yamlRes.contentType, yamlPath).valid) {
+          break;
+        }
+      }
+    }
+  }
+
+  // 2. Bounded same-origin sitemap discovery (robots.txt Sitemap: fallback & namespace-aware <sitemapindex> child expansion)
+  const sitemapRes = map["/sitemap.xml"];
+  const robotsRes = map["/robots.txt"];
+  const candidateChildSitemaps: string[] = [];
+
+  const isSitemapIndexBody = (res?: FetchedResource) =>
+    Boolean(res?.ok && !isHtmlPayload(res.body, res.contentType) && /<(?:[a-z0-9_-]+:)?sitemapindex\b/i.test(res.body));
+  const isUrlsetBody = (res?: FetchedResource) =>
+    Boolean(res?.ok && !isHtmlPayload(res.body, res.contentType) && /<(?:[a-z0-9_-]+:)?urlset\b/i.test(res.body));
+
+  const extractIndexLocs = (body: string) =>
+    [...body.matchAll(/<(?:[a-z0-9_-]+:)?loc>\s*([^<\s]+)\s*<\/(?:[a-z0-9_-]+:)?loc>/gi)].map((m) =>
+      decodeHtmlEntities(m[1]),
+    );
+
+  if (isSitemapIndexBody(sitemapRes) && sitemapRes) {
+    candidateChildSitemaps.push(...extractIndexLocs(sitemapRes.body).slice(0, 6));
+  } else if (!isUrlsetBody(sitemapRes) && robotsRes?.ok && !isHtmlPayload(robotsRes.body, robotsRes.contentType)) {
+    const parsedRobots = parseRobotsTxt(robotsRes.body);
+    candidateChildSitemaps.push(...parsedRobots.sitemaps.slice(0, 3));
+  }
+
+  let fetchedChildren = 0;
+  const seenChildUrls = new Set<string>();
+  for (let i = 0; i < candidateChildSitemaps.length && fetchedChildren < 2; i++) {
+    if (!canFetchMore()) break;
+    const childUrl = candidateChildSitemaps[i];
+    if (/\.gz(?:[?#]|$)/i.test(childUrl) || seenChildUrls.has(childUrl)) continue;
+    let parsedChild: URL;
+    try {
+      parsedChild = new URL(childUrl);
+    } catch {
+      continue;
+    }
+    if (!isApprovedDiscoveryOrigin(parsedChild, approvedOrigins)) continue;
+    if (parsedChild.pathname === "/sitemap.xml" && parsedChild.origin.toLowerCase() === originUrl.toLowerCase()) continue;
+    seenChildUrls.add(childUrl);
+
+    const childRes = await fetchResourceSafe(
+      parsedChild.origin,
+      `${parsedChild.pathname}${parsedChild.search}`,
+      fetcher,
+      FETCH_TIMEOUT_MS,
+      { requiredOrigin: parsedChild.origin, budget },
+    );
+    fetchedChildren++;
+    map[`/sitemap.xml#child-${fetchedChildren}`] = childRes;
+
+    // If a robots-declared alternate sitemap is itself a <sitemapindex>, expand its first child within the 2-child cap
+    if (fetchedChildren < 2 && isSitemapIndexBody(childRes)) {
+      candidateChildSitemaps.push(...extractIndexLocs(childRes.body).slice(0, 2));
+    }
+  }
+
   return map;
 }
 
@@ -661,104 +1037,6 @@ export function isHtmlPayload(body: string, contentType: string): boolean {
     sample.includes("<head>") ||
     sample.includes("<body")
   );
-}
-
-type RobotsRule = { type: "allow" | "disallow"; path: string };
-
-type ParsedRobots = {
-  groups: Array<{ agents: string[]; rules: RobotsRule[] }>;
-  sitemaps: string[];
-};
-
-export function parseRobotsTxt(raw: string): ParsedRobots {
-  const lines = raw.split(/\r?\n/);
-  const groups: Array<{ agents: string[]; rules: RobotsRule[] }> = [];
-  const sitemaps: string[] = [];
-
-  let currentGroup: { agents: string[]; rules: RobotsRule[] } | null = null;
-  let lastWasAgent = false;
-
-  for (const rawLine of lines) {
-    const hashIdx = rawLine.indexOf("#");
-    const line = (hashIdx >= 0 ? rawLine.slice(0, hashIdx) : rawLine).trim();
-    if (!line) continue;
-
-    const colonIdx = line.indexOf(":");
-    if (colonIdx < 0) continue;
-
-    const field = line.slice(0, colonIdx).trim().toLowerCase();
-    const value = line.slice(colonIdx + 1).trim();
-
-    if (field === "sitemap") {
-      if (/^https?:\/\/\S+/i.test(value)) {
-        sitemaps.push(value);
-      }
-      continue;
-    }
-
-    if (field === "user-agent") {
-      const agent = value.toLowerCase();
-      if (!agent) continue;
-      if (!currentGroup || !lastWasAgent) {
-        currentGroup = { agents: [agent], rules: [] };
-        groups.push(currentGroup);
-      } else {
-        currentGroup.agents.push(agent);
-      }
-      lastWasAgent = true;
-      continue;
-    }
-
-    if (field === "allow" || field === "disallow") {
-      if (!currentGroup) {
-        currentGroup = { agents: ["*"], rules: [] };
-        groups.push(currentGroup);
-      }
-      currentGroup.rules.push({ type: field, path: value });
-      lastWasAgent = false;
-    }
-  }
-
-  return { groups, sitemaps };
-}
-
-export function isBotAllowedRoot(parsed: ParsedRobots, botName: string): boolean {
-  const target = botName.toLowerCase();
-  const specificRules: RobotsRule[] = [];
-  const wildcardRules: RobotsRule[] = [];
-
-  for (const group of parsed.groups) {
-    if (group.agents.some((a) => a === target || (a !== "*" && target.startsWith(a)))) {
-      specificRules.push(...group.rules);
-    } else if (group.agents.includes("*")) {
-      wildcardRules.push(...group.rules);
-    }
-  }
-
-  const activeRules = specificRules.length > 0 ? specificRules : wildcardRules;
-  if (activeRules.length === 0) return true;
-
-  let bestMatchLen = -1;
-  let bestDecision = true;
-
-  for (const rule of activeRules) {
-    if (!rule.path) {
-      if (rule.type === "disallow" && bestMatchLen < 0) {
-        bestDecision = true;
-      }
-      continue;
-    }
-    const cleanPattern = rule.path.replace(/\*+$/, "");
-    if ("/".startsWith(cleanPattern) || cleanPattern === "") {
-      const len = cleanPattern.length;
-      if (len > bestMatchLen || (len === bestMatchLen && rule.type === "allow")) {
-        bestMatchLen = len;
-        bestDecision = rule.type === "allow";
-      }
-    }
-  }
-
-  return bestDecision;
 }
 
 function decodeHtmlEntities(input: string): string {
@@ -933,51 +1211,106 @@ export function extractDomainSignals(
     }
   }
 
+  // Normalized sitemap discovery across /sitemap.xml and any bounded child sitemaps
   const sitemapRes = resources["/sitemap.xml"];
+  const childSitemapKeys = Object.keys(resources).filter((k) => k.startsWith("/sitemap.xml#child-"));
   const sitemapUrls: string[] = [];
-  if (sitemapRes && sitemapRes.ok && !isHtmlPayload(sitemapRes.body, sitemapRes.contentType)) {
-    for (const locMatch of sitemapRes.body.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)) {
+  const sitemapWarnings: string[] = [];
+  let sitemapIndexesFound = 0;
+  let childSitemapsFetched = 0;
+  let childSitemapsSkipped = 0;
+  let totalPageUrlsDiscovered = 0;
+
+  const extractUrlsetLocs = (res: FetchedResource) => {
+    if (!res.ok || isHtmlPayload(res.body, res.contentType)) return;
+    if (res.truncated) {
+      sitemapWarnings.push(`${res.path} was truncated at 250 KB; URL coverage is partial.`);
+    }
+    for (const locMatch of res.body.matchAll(/<(?:[a-z0-9_-]+:)?loc>\s*([^<\s]+)\s*<\/(?:[a-z0-9_-]+:)?loc>/gi)) {
       const loc = decodeHtmlEntities(locMatch[1]);
-      if (/^https?:\/\//i.test(loc) && !sitemapUrls.includes(loc)) {
+      if (!/^https?:\/\//i.test(loc)) continue;
+      if (/\.(?:xml|xml\.gz|gz)(?:[?#]|$)/i.test(loc)) continue;
+      totalPageUrlsDiscovered++;
+      if (!sitemapUrls.includes(loc) && sitemapUrls.length < 24) {
         sitemapUrls.push(loc);
-        if (sitemapUrls.length >= 16) break;
       }
+    }
+  };
+
+  if (sitemapRes && sitemapRes.ok && !isHtmlPayload(sitemapRes.body, sitemapRes.contentType)) {
+    if (/<(?:[a-z0-9_-]+:)?sitemapindex\b/i.test(sitemapRes.body)) {
+      sitemapIndexesFound = 1;
+      const indexLocs = [...sitemapRes.body.matchAll(/<(?:[a-z0-9_-]+:)?loc>\s*([^<\s]+)\s*<\/(?:[a-z0-9_-]+:)?loc>/gi)];
+      const compressedCount = indexLocs.filter((m) => /\.gz(?:[?#]|$)/i.test(m[1])).length;
+      if (compressedCount > 0) {
+        sitemapWarnings.push(`Skipped ${compressedCount} gzipped (.xml.gz) child sitemap(s).`);
+      }
+      childSitemapsFetched = childSitemapKeys.length;
+      childSitemapsSkipped = Math.max(0, indexLocs.length - childSitemapsFetched);
+    } else {
+      extractUrlsetLocs(sitemapRes);
+    }
+  }
+  let failedChildren = 0;
+  for (const ck of childSitemapKeys) {
+    const child = resources[ck];
+    if (!child) continue;
+    if (!child.ok || isHtmlPayload(child.body, child.contentType)) {
+      failedChildren++;
+      sitemapWarnings.push(`Child sitemap ${child.url} failed (HTTP ${child.status}).`);
+      continue;
+    }
+    if (/<(?:[a-z0-9_-]+:)?sitemapindex\b/i.test(child.body)) {
+      sitemapIndexesFound++;
+    } else {
+      extractUrlsetLocs(child);
     }
   }
 
-  const openApiOperations: OpenApiOperation[] = [];
-  const openApiRes = resources["/openapi.json"];
-  if (openApiRes && openApiRes.ok && !isHtmlPayload(openApiRes.body, openApiRes.contentType)) {
-    try {
-      const parsed = JSON.parse(openApiRes.body) as Record<string, unknown>;
-      const paths = parsed.paths;
-      if (paths && typeof paths === "object") {
-        for (const [routePath, methodsObj] of Object.entries(paths as Record<string, unknown>)) {
-          if (!methodsObj || typeof methodsObj !== "object") continue;
-          for (const method of ["get", "post", "put", "patch", "delete"]) {
-            const op = (methodsObj as Record<string, unknown>)[method];
-            if (op && typeof op === "object") {
-              const opRec = op as Record<string, unknown>;
-              const summary =
-                (typeof opRec.summary === "string" && opRec.summary.trim()) ||
-                (typeof opRec.description === "string" && opRec.description.trim().slice(0, 120)) ||
-                (typeof opRec.operationId === "string" && opRec.operationId.trim()) ||
-                "";
-              openApiOperations.push({
-                path: routePath,
-                method: method.toUpperCase(),
-                summary,
-              });
-              if (openApiOperations.length >= 12) break;
-            }
-          }
-          if (openApiOperations.length >= 12) break;
-        }
-      }
-    } catch {
-      // invalid JSON handled in rules
+  const sitemapCoverage: SitemapCoverage = {
+    sitemapIndexesFound,
+    childSitemapsFetched: childSitemapKeys.length - failedChildren,
+    childSitemapsSkipped: childSitemapsSkipped + failedChildren,
+    totalPageUrlsDiscovered,
+    retainedSampleUrls: sitemapUrls.length,
+    partialCoverage: childSitemapsSkipped > 0 || failedChildren > 0 || totalPageUrlsDiscovered > sitemapUrls.length || sitemapWarnings.length > 0,
+    warnings: sitemapWarnings,
+  };
+
+  // Normalized OpenAPI discovery across /openapi.json, /openapi.yaml, /swagger.yaml
+  const openApiCandidates: Array<{ path: string; res?: FetchedResource }> = [
+    { path: "/openapi.json", res: resources["/openapi.json"] },
+    { path: "/openapi.yaml", res: resources["/openapi.yaml"] },
+    { path: "/swagger.yaml", res: resources["/swagger.yaml"] },
+  ];
+  let openApiOperations: OpenApiOperation[] = [];
+  let openApiSourcePath: string | null = null;
+  let openApiFormat: "json" | "yaml" | null = null;
+  let openApiContact: string | null = null;
+
+  for (const cand of openApiCandidates) {
+    if (!cand.res || !cand.res.ok || isHtmlPayload(cand.res.body, cand.res.contentType)) continue;
+    const parsedOa = parseOpenApiDocument(cand.res.body, cand.res.contentType, cand.path);
+    if (parsedOa.valid) {
+      openApiOperations = parsedOa.operations;
+      openApiSourcePath = cand.path;
+      openApiFormat = parsedOa.format;
+      openApiContact = parsedOa.contactEmail || parsedOa.contactUrl;
+      break;
     }
   }
+
+  const robotsResForMatrix = resources["/robots.txt"];
+  const parsedRobotsForMatrix =
+    robotsResForMatrix?.ok && !isHtmlPayload(robotsResForMatrix.body, robotsResForMatrix.contentType)
+      ? parseRobotsTxt(robotsResForMatrix.body)
+      : { groups: [], sitemaps: [] };
+  const botMatrix = buildBotAccessMatrix(parsedRobotsForMatrix);
+
+  const llmsFullRes = resources["/llms-full.txt"];
+  const hasLlmsFullTxt = Boolean(llmsFullRes?.ok && llmsFullRes.byteLength >= 32 && !isHtmlPayload(llmsFullRes.body, llmsFullRes.contentType));
+  const agentJsonRes = resources["/.well-known/agent.json"];
+  const hasAgentJson = Boolean(agentJsonRes?.ok && !isHtmlPayload(agentJsonRes.body, agentJsonRes.contentType));
 
   const jsonLdTypesSet = new Set<string>();
   for (const ldMatch of html.matchAll(/<script\b[^>]*type\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json')[^>]*>([\s\S]*?)<\/script>/gi)) {
@@ -1009,8 +1342,14 @@ export function extractDomainSignals(
     sitemapUrls,
     navLinks,
     openApiOperations,
-    supportContact,
+    supportContact: supportContact || openApiContact,
     jsonLdTypes: [...jsonLdTypesSet],
+    openApiSourcePath,
+    openApiFormat,
+    sitemapCoverage,
+    botMatrix,
+    hasLlmsFullTxt,
+    hasAgentJson,
   };
 }
 
@@ -1294,7 +1633,7 @@ export function evaluateDomainResources(
     sitemapRes &&
       sitemapRes.ok &&
       !isHtmlPayload(sitemapRes.body, sitemapRes.contentType) &&
-      (/<urlset\b/i.test(sitemapRes.body) || /<sitemapindex\b/i.test(sitemapRes.body)),
+      (/<(?:[a-z0-9_-]+:)?urlset\b/i.test(sitemapRes.body) || /<(?:[a-z0-9_-]+:)?sitemapindex\b/i.test(sitemapRes.body)),
   );
   if (parsedRobots.sitemaps.length > 0) {
     rules.push({
@@ -1905,20 +2244,22 @@ export function evaluateDomainResources(
     });
   }
 
-  // AR-20 (4 pts): Machine-readable /sitemap.xml or /openapi.json
-  let openApiValid = false;
-  if (openApiRes && openApiRes.ok && !isHtmlPayload(openApiRes.body, openApiRes.contentType)) {
-    try {
-      const parsedOa = JSON.parse(openApiRes.body) as Record<string, unknown>;
-      openApiValid = Boolean(parsedOa && typeof parsedOa === "object" && (parsedOa.openapi || parsedOa.swagger));
-    } catch {
-      openApiValid = false;
-    }
-  }
-  if (openApiValid || sitemapXmlValid) {
+  // AR-20 (4 pts): Machine-readable /sitemap.xml, robots-declared alternate sitemap, or OpenAPI JSON/YAML
+  const altSitemapValid = Object.keys(resources).some((k) => {
+    if (!k.startsWith("/sitemap.xml#child-")) return false;
+    const r = resources[k];
+    return Boolean(r?.ok && !isHtmlPayload(r.body, r.contentType) && /<(?:[a-z0-9_-]+:)?(?:urlset|sitemapindex)\b/i.test(r.body));
+  });
+  const openApiValid = Boolean(signals.openApiSourcePath);
+  const openApiResActual = signals.openApiSourcePath ? resources[signals.openApiSourcePath] : openApiRes;
+  if (openApiValid || sitemapXmlValid || altSitemapValid) {
     const foundWhich = [
-      sitemapXmlValid ? `/sitemap.xml (${signals.sitemapUrls.length} sampled URLs)` : "",
-      openApiValid ? `/openapi.json (${signals.openApiOperations.length} sampled ops)` : "",
+      sitemapXmlValid
+        ? `/sitemap.xml (${signals.sitemapUrls.length} sampled URLs)`
+        : altSitemapValid
+          ? `robots-declared sitemap (${signals.sitemapUrls.length} sampled URLs)`
+          : "",
+      openApiValid ? `${signals.openApiSourcePath} (${signals.openApiOperations.length} sampled ops)` : "",
     ]
       .filter(Boolean)
       .join(" + ");
@@ -2068,7 +2409,7 @@ export function evaluateDomainResources(
   // AR-23 (4 pts): CORS Access-Control-Allow-Origin header on MCP / machine discovery artifacts
   const mcpHasCors = Boolean(parsedMcp && mcpRes?.corsOrigin);
   const secondaryHasCors = Boolean(
-    (openApiValid && openApiRes?.corsOrigin) || (llmsValid && llmsRes?.corsOrigin),
+    (openApiValid && openApiResActual?.corsOrigin) || (llmsValid && llmsRes?.corsOrigin),
   );
   if (mcpHasCors && mcpRes) {
     rules.push({
@@ -2182,13 +2523,9 @@ export function evaluateDomainResources(
       machineContact = parsedMcp.documentation;
     }
   }
-  if (!machineContact && openApiValid && openApiRes) {
-    try {
-      const oa = JSON.parse(openApiRes.body) as { info?: { contact?: { email?: string; url?: string } } };
-      machineContact = oa.info?.contact?.email || oa.info?.contact?.url || "";
-    } catch {
-      // ignore
-    }
+  if (!machineContact && openApiValid && openApiResActual) {
+    const parsedOa = parseOpenApiDocument(openApiResActual.body, openApiResActual.contentType, signals.openApiSourcePath ?? "");
+    machineContact = parsedOa.contactEmail || parsedOa.contactUrl || "";
   }
 
   if (machineContact) {
@@ -2252,7 +2589,14 @@ export function evaluateDomainResources(
 
   const totalScore = pillars.reduce((acc, p) => acc + p.pointsEarned, 0);
   const fetchSummary: Record<string, FetchDiagnostic> = {};
-  for (const path of AUDIT_PATHS) {
+  const diagPaths = [
+    ...AUDIT_PATHS,
+    ...EXTENDED_DISCOVERY_PATHS,
+    "/openapi.yaml",
+    "/swagger.yaml",
+    ...Object.keys(resources).filter((k) => k.startsWith("/sitemap.xml#child-")),
+  ];
+  for (const path of diagPaths) {
     const r = resources[path];
     if (r) {
       fetchSummary[path] = {
@@ -2261,6 +2605,13 @@ export function evaluateDomainResources(
         byteLength: r.byteLength,
         durationMs: r.durationMs,
         ...(r.error ? { error: r.error } : {}),
+        ...(r.finalUrl ? { finalUrl: r.finalUrl } : {}),
+        ...(r.redirectChain?.length ? { redirectChain: r.redirectChain } : {}),
+        ...(r.truncated ? { truncated: true } : {}),
+        ...(r.classification ? { classification: r.classification } : {}),
+        ...(r.confidence ? { confidence: r.confidence } : {}),
+        ...(r.diagnosticEvidence ? { diagnosticEvidence: r.diagnosticEvidence } : {}),
+        ...(r.provenance ? { provenance: r.provenance } : {}),
       };
     }
   }

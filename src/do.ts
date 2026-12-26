@@ -152,7 +152,35 @@ export class AgentReadyDO extends DurableObject<Env & Offers> {
 
         CREATE INDEX IF NOT EXISTS idx_leaderboard_score
           ON leaderboard (total_score DESC, audited_at DESC);
+
+        CREATE TABLE IF NOT EXISTS hourly_limits (
+          bucket_key TEXT PRIMARY KEY,
+          count INTEGER NOT NULL DEFAULT 0,
+          reset_at INTEGER NOT NULL
+        );
       `);
+    });
+  }
+
+  async consumeHourlyLimit(bucketKey: string, limit: number, windowMs: number = 3_600_000): Promise<{ allowed: boolean; remaining: number }> {
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql
+        .exec<{ count: number; reset_at: number }>("SELECT count, reset_at FROM hourly_limits WHERE bucket_key = ? LIMIT 1", bucketKey)
+        .toArray()[0];
+      if (!row || row.reset_at <= now) {
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO hourly_limits (bucket_key, count, reset_at) VALUES (?, 1, ?)",
+          bucketKey,
+          now + windowMs,
+        );
+        return { allowed: true, remaining: Math.max(0, limit - 1) };
+      }
+      if (row.count >= limit) {
+        return { allowed: false, remaining: 0 };
+      }
+      this.ctx.storage.sql.exec("UPDATE hourly_limits SET count = count + 1 WHERE bucket_key = ?", bucketKey);
+      return { allowed: true, remaining: Math.max(0, limit - row.count - 1) };
     });
   }
 
