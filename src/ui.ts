@@ -11,7 +11,7 @@ import type {
 const feedback = `<details class="price-feedback">
   <summary>Need a lower price? Tell us what's fair.</summary>
   <form method="post" action="/api/price-feedback" aria-label="Price feedback">
-    <label>Target price ($/mo, optional)<input name="targetPrice" type="number" inputmode="decimal" min="0" max="999999.99" step="0.01"></label>
+    <label>Target price (USD, optional)<input name="targetPrice" type="number" inputmode="decimal" min="0" max="999999.99" step="0.01"></label>
     <label>Short note<textarea name="note" rows="2" maxlength="1000"></textarea></label>
     <label>Email (optional)<input name="email" type="email" autocomplete="email" maxlength="254"></label>
     <button class="btn btn-ink" type="submit">Send feedback</button>
@@ -267,10 +267,13 @@ export function renderLayout(opts: LayoutOptions): string {
   <main class="wrap">
     <section id="checkout-success-banner" class="checkout-banner" role="status" aria-live="polite" hidden>
       <div>
-        <strong>AgentReady Pro payment received</strong>
-        <p style="margin:.35rem 0 0;color:var(--ink-2)">Check your Polar receipt email for your <code>AGRD-</code> license key, then activate it below to unlock 500 monthly updates, weekly score monitoring, and hosted <code>/mcp/:domain</code> bridges.</p>
+        <strong>Payment received</strong>
+        <p style="margin:.35rem 0 0;color:var(--ink-2)">For the <strong>$19 Fix-Pack</strong> or <strong>$29/mo Agency Monitor</strong>, open <a href="/purchases">your purchases</a> in this same browser to download your ZIP or manage monitored sites. For <strong>Pro ($99/mo)</strong>, paste the <code>AGRD-</code> key from your Polar receipt email below.</p>
       </div>
-      <button type="button" id="checkout-success-dismiss" class="btn btn-sec">Dismiss</button>
+      <div style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:center">
+        <a href="/purchases" class="btn btn-sig">Open your purchases</a>
+        <button type="button" id="checkout-success-dismiss" class="btn btn-sec">Dismiss</button>
+      </div>
     </section>
     ${opts.bodyHtml}
     <details class="card" id="activation">

@@ -88,5 +88,10 @@ it("shows one closed pricing disclosure and explains retention", async () => {
   const html = await (await SELF.fetch(origin + "/pricing")).text();
   expect(html.match(/data-upgrade-cta="/g)).toHaveLength(4);
   expect(html.match(/<details class="price-feedback">\s*<summary>Need a lower price\? Tell us what's fair\.<\/summary>/g)).toHaveLength(1);
+  expect(html).toContain("Target price (USD, optional)");
+  expect(html).not.toContain("Target price ($/mo, optional)");
   expect(html).toContain("scrubbed run diagnostics for 30 days");
+  const purchases = await (await SELF.fetch(origin + "/purchases")).text();
+  expect(purchases).toContain("No Fix-Pack or Agency purchase is linked to this browser yet.");
+  expect(purchases).toContain("mailto:hello@pistacks.com");
 });

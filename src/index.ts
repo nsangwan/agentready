@@ -1392,6 +1392,9 @@ async function routeRequest(
       const reference = session ? await sha256Hex(session) : "";
       const access = await billing().purchases(reference);
       let bodyHtml = "<h1>Your purchases</h1><p>Use the browser you paid with. If your payment is still processing, refresh this page in a moment.</p>";
+      if (!access.domains.length && !access.agency) {
+        bodyHtml += `<section class="card"><p style="margin:0;color:var(--ink-2)">No Fix-Pack or Agency purchase is linked to this browser yet. Bought Pro ($99/mo)? Activate your <code>AGRD-</code> license key below. Switched browsers or cleared cookies after buying a Fix-Pack or Agency plan? Email <a href="mailto:hello@pistacks.com">hello@pistacks.com</a> with your Polar receipt email and we’ll reconnect it.</p></section>`;
+      }
       if (access.domains.length) {
         bodyHtml += `<section class="card"><h2>Domain Fix-Pack</h2><p>Each purchase locks to the first domain you download. You can download it again here.</p>
           ${access.domains.map(domain => `<form class="audit-form" method="post" action="/api/v1/compile">
@@ -1824,7 +1827,12 @@ async function routeRequest(
 
       const pack = body?.format === "zip";
       const owner = pack && session && request.headers.get("origin") === origin ? await sha256Hex(session) : "";
-      const paymentRequired = () => jsonResponse({ ok: false, error: "A paid Fix-Pack for this domain is required." }, 403);
+      const paymentRequired = () => jsonResponse({
+        ok: false,
+        error: "A paid Fix-Pack for this domain is required.",
+        upgradeUrl: packOffer().checkoutUrl,
+        purchasesUrl: origin + "/purchases",
+      }, 403);
       if (pack) {
         const domain = normalizeAndValidateDomain(rawDomain);
         if (!domain.ok) return jsonResponse({ ok: false, error: domain.error }, 400);

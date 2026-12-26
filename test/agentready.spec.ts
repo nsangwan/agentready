@@ -1575,7 +1575,13 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     }), {externalFetcher: buildMockFetcher({})});
     const data = { id: "ord_pack", product_id: "product_pack", license_key: "AGRD-PACK", metadata: {reference_id, workspace_id: "ws"} };
     await deliver("order.paid", {...data, product: {id: "product_agency"}});
-    expect((await download("packed.io")).status).toBe(403);
+    const unpaid = await download("packed.io");
+    expect(unpaid.status).toBe(403);
+    await expect(unpaid.json()).resolves.toMatchObject({
+      ok: false,
+      upgradeUrl: "https://agentready.pistacks.com/checkout/fix-pack",
+      purchasesUrl: "https://agentready.pistacks.com/purchases",
+    });
     await deliver("order.paid", data, "2026-01-02");
     const billing = env.AGENT_DO.getByName("__billing__");
     expect(await billing.verifyLicenseKey(data.license_key)).toMatchObject({data: {valid: false}});

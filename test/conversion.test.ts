@@ -501,6 +501,8 @@ describe("Conversion UI wiring: checkout=success, Wise modal, /api/v1/config, an
       const html = await res.text();
 
       expect(html).toContain('id="checkout-success-banner"');
+      expect(html).toContain('href="/purchases" class="btn btn-sig">Open your purchases</a>');
+      expect(html).toContain("$19 Fix-Pack");
       expect(html).toContain('id="checkout-success-dismiss"');
       expect(html).toContain('id="wise-invoice-dialog"');
       expect(html).toContain('id="wise-invoice-form"');
