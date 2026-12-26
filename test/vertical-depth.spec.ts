@@ -458,6 +458,42 @@ describe("Pillar 2 & 3: Workspace Auth Isolation, CAS, Expiry, XLSX & CSP Dossie
     expect(Object.keys(prodFiles)).toContain("robots.txt.manual-review.txt");
   });
 
+  it("enforces replaceCatalog and excludePatterns strictly across llms.txt and curatedEntries", () => {
+    const rep = evaluateDomainResources("linear.app", "https://linear.app", {
+      "/openapi.yaml": {
+        path: "/openapi.yaml",
+        url: "https://linear.app/openapi.yaml",
+        ok: true,
+        status: 200,
+        contentType: "application/yaml",
+        corsOrigin: null,
+        body: "openapi: 3.1.0\ninfo:\n  title: Petstore\npaths:\n  /pet:\n    post:\n      summary: Add a pet\n",
+        byteLength: 90,
+        truncated: false,
+        durationMs: 1,
+      },
+    });
+    const arts = buildWorkspaceArtifacts({
+      report: rep,
+      resources: {},
+      appOrigin: "https://agentready.pistacks.com",
+      isStaging: true,
+      curation: {
+        replaceCatalog: true,
+        excludePatterns: ["/pet", "petstore"],
+        customEntries: [
+          { title: "Docs", url: "https://linear.app/docs", summary: "Product docs", category: "Documentation & APIs", included: true },
+          { title: "Developers", url: "https://linear.app/developers", summary: "API docs", category: "Documentation & APIs", included: true },
+          { title: "Pricing", url: "https://linear.app/pricing", summary: "Plans", category: "Operations & Policies", included: true },
+        ],
+      },
+    });
+    expect(arts.curatedEntries).toHaveLength(3);
+    expect(arts.llmsTxt).not.toContain("/pet");
+    expect(arts.llmsTxt).not.toContain("petstore");
+    expect(arts.dossierHtml).toContain("Private Staging Scope");
+  });
+
   it("enforces the shared 14-request audit budget even under redirect chains", async () => {
     let calls = 0;
     const redirFetcher = (async (input: RequestInfo | URL) => {

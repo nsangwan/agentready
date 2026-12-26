@@ -103,9 +103,10 @@ export function buildWorkspaceArtifacts(options: {
   bundle?: CompiledBundle | null;
   appOrigin: string;
   revision?: number;
+  isStaging?: boolean;
   now?: string;
 }): WorkspaceArtifacts {
-  const { report, resources, appOrigin } = options;
+  const { report, resources, appOrigin, isStaging = false } = options;
   const revision = options.revision ?? 1;
   const generatedAt = options.now ?? new Date().toISOString();
   const cleanOrigin = appOrigin.replace(/\/$/, "");
@@ -124,20 +125,30 @@ export function buildWorkspaceArtifacts(options: {
     mcpToolDescriptions: options.curation?.mcpToolDescriptions ?? {},
   };
 
-  // 1. Curated Knowledge Entries
-  const baseEntries = buildKnowledgeCatalog(report, hostedMcpEndpoint);
+  // 1. Curated Knowledge Entries (honoring replaceCatalog, excludedUrls, and excludePatterns strictly)
+  const baseEntries = curation.replaceCatalog ? [] : buildKnowledgeCatalog(report, hostedMcpEndpoint);
   const excludedSet = new Set(curation.excludedUrls.map((u) => u.trim()));
+  const excludePatterns = (curation.excludePatterns ?? [])
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  const isExcluded = (url: string, title = "") => {
+    const clean = url.trim();
+    if (excludedSet.has(clean)) return true;
+    const hay = `${clean} ${title}`.toLowerCase();
+    return excludePatterns.some((pat) => hay.includes(pat));
+  };
+
   const mergedEntries: KnowledgeEntry[] = [];
   const seenUrls = new Set<string>();
 
   for (const e of baseEntries) {
-    if (excludedSet.has(e.url) || !isSafeHttpUrl(e.url)) continue;
+    if (isExcluded(e.url, e.title) || !isSafeHttpUrl(e.url)) continue;
     seenUrls.add(e.url);
     mergedEntries.push(e);
   }
   for (const ce of curation.customEntries) {
     const trimmedUrl = ce.url.trim();
-    if (!ce.included || !isSafeHttpUrl(trimmedUrl) || excludedSet.has(trimmedUrl)) continue;
+    if (!ce.included || !isSafeHttpUrl(trimmedUrl) || isExcluded(trimmedUrl, ce.title)) continue;
     if (seenUrls.has(trimmedUrl)) {
       const idx = mergedEntries.findIndex((m) => m.url === trimmedUrl);
       if (idx >= 0) {
@@ -174,20 +185,22 @@ export function buildWorkspaceArtifacts(options: {
     .trim()
     .slice(0, 260);
 
-  const discoveryEntries: KnowledgeEntry[] = [
-    {
-      title: "MCP Discovery Manifest",
-      url: `${report.originUrl}/.well-known/mcp.json`,
-      summary: "JSON discovery document declaring Streamable HTTP MCP transport and tool schemas.",
-      category: "Machine Discovery & MCP",
-    },
-    {
-      title: "Hosted Streamable HTTP MCP Server",
-      url: hostedMcpEndpoint,
-      summary: "JSON-RPC 2.0 MCP endpoint supporting initialize, tools/list, and tools/call.",
-      category: "Machine Discovery & MCP",
-    },
-  ].filter((d) => !excludedSet.has(d.url));
+  const discoveryEntries: KnowledgeEntry[] = curation.replaceCatalog
+    ? []
+    : [
+        {
+          title: "MCP Discovery Manifest",
+          url: `${report.originUrl}/.well-known/mcp.json`,
+          summary: "JSON discovery document declaring Streamable HTTP MCP transport and tool schemas.",
+          category: "Machine Discovery & MCP",
+        },
+        {
+          title: "Hosted Streamable HTTP MCP Server",
+          url: hostedMcpEndpoint,
+          summary: "JSON-RPC 2.0 MCP endpoint supporting initialize, tools/list, and tools/call.",
+          category: "Machine Discovery & MCP",
+        },
+      ].filter((d) => !isExcluded(d.url, d.title));
 
   const encoder = new TextEncoder();
   const headerLines = [
@@ -489,6 +502,7 @@ export function buildWorkspaceArtifacts(options: {
     assumptions,
     revision,
     generatedAt,
+    isStaging,
   });
 
   return {
@@ -532,8 +546,15 @@ function renderExecutiveDossierHtml(params: {
   assumptions: string[];
   revision: number;
   generatedAt: string;
+  isStaging?: boolean;
 }): string {
-  const { report, projectedReport, robotsResult, llmsTxt, assumptions, revision, generatedAt } = params;
+  const { report, projectedReport, robotsResult, llmsTxt, assumptions, revision, generatedAt, isStaging = false } = params;
+  const uploadedPaths = Object.entries(report.fetchSummary)
+    .filter(([, d]) => d.provenance === "uploaded")
+    .map(([p]) => p);
+  const scopeBanner = isStaging
+    ? `<p style="padding:.65rem .85rem;border-radius:8px;background:#FEF3C7;color:#925400;font-weight:600;margin:0 0 1rem">Private Staging Scope (${uploadedPaths.length} uploaded file(s): ${escapeHtmlStrict(uploadedPaths.join(", ") || "none")}). Endpoints not included in this upload are marked as not provided rather than live production outages.</p>`
+    : "";
   const failing = report.rules.filter((r) => r.status !== "pass");
   const safeOriginHref = isSafeHttpUrl(report.originUrl) ? report.originUrl : "#";
 
@@ -614,8 +635,9 @@ function renderExecutiveDossierHtml(params: {
 </head>
 <body>
   <article class="doc">
-    <h1>Agent-Readiness Executive Audit Dossier</h1>
+    <h1>Agent-Readiness Executive Audit Dossier${isStaging ? " (Private Staging)" : ""}</h1>
     <p class="meta">Domain: <strong class="mono">${escapeHtmlStrict(report.domain)}</strong> · Origin: <a href="${escapeHtmlStrict(safeOriginHref)}">${escapeHtmlStrict(report.originUrl)}</a> · Audited ${escapeHtmlStrict(report.auditedAt)} · Revision ${revision}</p>
+    ${scopeBanner}
 
     <div class="kpis">
       <div class="kpi"><div class="kpi-label">Observed Score</div><div class="kpi-val">${report.totalScore}/100 (${escapeHtmlStrict(report.grade)})</div></div>

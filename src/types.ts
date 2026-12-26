@@ -228,7 +228,9 @@ export type RobotsBotPolicy = {
 export type WorkspaceCuration = {
   brandTitle?: string;
   brandSummary?: string;
+  replaceCatalog?: boolean;
   excludedUrls: string[];
+  excludePatterns?: string[];
   customEntries: CurationUrlEntry[];
   llmsFullNotes: Array<{ heading: string; content: string }>;
   robotsPolicy: Partial<RobotsBotPolicy>;

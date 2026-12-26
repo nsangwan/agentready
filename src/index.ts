@@ -1727,9 +1727,11 @@ async function routeRequest(
           curation: snap.curation,
           appOrigin,
           revision: snap.revision,
+          isStaging: snap.isStaging,
         });
 
         const safeDomain = snap.domain.replace(/[^a-z0-9.-]/gi, "_");
+        const scopeTag = snap.isStaging ? "-staging" : "";
 
         if (artifactName === "dossier.html") {
           return new Response(artifacts.dossierHtml, {
@@ -1740,7 +1742,7 @@ async function routeRequest(
               "X-Content-Type-Options": "nosniff",
               "Referrer-Policy": "no-referrer",
               "Cache-Control": "private, no-store",
-              "Content-Disposition": `attachment; filename="${safeDomain}-readiness-dossier.html"`,
+              "Content-Disposition": `attachment; filename="${safeDomain}${scopeTag}-readiness-dossier.html"`,
             },
           });
         }
@@ -1753,7 +1755,7 @@ async function routeRequest(
               "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
               "X-Content-Type-Options": "nosniff",
               "Cache-Control": "private, no-store",
-              "Content-Disposition": `attachment; filename="${safeDomain}-audit-workbook.xlsx"`,
+              "Content-Disposition": `attachment; filename="${safeDomain}${scopeTag}-audit-workbook.xlsx"`,
             },
           });
         }
@@ -1766,7 +1768,7 @@ async function routeRequest(
               "Content-Type": "application/zip",
               "X-Content-Type-Options": "nosniff",
               "Cache-Control": "private, no-store",
-              "Content-Disposition": `attachment; filename="${safeDomain}-preview-kit.zip"`,
+              "Content-Disposition": `attachment; filename="${safeDomain}${scopeTag}-preview-kit.zip"`,
             },
           });
         }
