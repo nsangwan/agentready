@@ -1453,26 +1453,32 @@ async function routeRequest(
         name => /prefetch|prerender/i.test(request.headers.get(name) ?? ""),
       );
       // MCP discovery exposes the same link. Only count user-activated document navigations.
-      const navigation = request.headers.get("sec-fetch-site") === "same-origin" &&
+      const site = request.headers.get("sec-fetch-site");
+      const referrer = request.headers.get("referer");
+      const sameOrigin = site === "same-origin" ||
+        (site === null && !!referrer && URL.parse(referrer)?.origin === url.origin);
+      const navigation = sameOrigin &&
         request.headers.get("sec-fetch-user") === "?1" &&
         request.headers.get("sec-fetch-mode") === "navigate" &&
         request.headers.get("sec-fetch-dest") === "document";
       const agent = request.headers.get("user-agent")?.trim();
       const duplicate = /(?:^|;\s*)__Host-agentready-upgrade=1(?:;|$)/.test(request.headers.get("cookie") ?? "");
-      const headers = new Headers({ Location: destination, "Cache-Control": "no-store" });
+      if (tier !== "pro" && url.origin !== origin) return Response.redirect(origin + "/checkout/" + tier, 307);
+      const checkout = new URL(destination);
+      const id = crypto.randomUUID();
+      const reference = await sha256Hex(id);
+      checkout.searchParams.set("reference_id", reference);
+      const headers = new Headers({ Location: checkout.href, "Cache-Control": "no-store" });
       if (tier !== "pro") {
-        if (url.origin !== origin) return Response.redirect(origin + "/checkout/" + tier, 307);
-        const checkout = new URL(destination);
-        const id = session || crypto.randomUUID();
-        checkout.searchParams.set("reference_id", await sha256Hex(id));
-        headers.set("Location", checkout.href);
-        headers.append("Set-Cookie", "__Host-ar-orders=" + id + "; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Lax");
+        // First purchases retain the legacy hash lookup. Repeat checkouts share only the recovery cookie.
+        if (session) await billing().linkCheckout(reference, await sha256Hex(session));
+        headers.append("Set-Cookie", "__Host-ar-orders=" + (session || id) + "; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Lax");
       }
       if (telemetryAllowed && !isHead && !speculative && navigation && !duplicate && agent && /^Mozilla\/5\.0\b/i.test(agent) &&
-          !/bot|spider|crawl|preview|headless|mcpclient|python|wget|playwright|puppeteer|selenium|webdriver|phantomjs|lighthouse|pagespeed|monitor|scanner|axios|node-fetch|undici|httpclient|httpx|go-http|postman|scrapy|automation/i.test(agent)) {
+          !/bot|spider|crawl|preview|curl|prefetch|prerender|headless|mcpclient|python|wget|playwright|puppeteer|selenium|webdriver|phantomjs|lighthouse|pagespeed|monitor|scanner|axios|node-fetch|undici|httpclient|httpx|go-http|postman|scrapy|automation/i.test(agent)) {
         const ipHash = await checkoutIpHash(request, env.OPS_EVAL_INGEST_TOKEN);
         if (ipHash) {
-          track({ kind: "funnel", stage: "upgrade_click", route: path, ipHash, context: { tier } });
+          track({ kind: "funnel", stage: "upgrade_click", route: "/checkout/" + tier, ipHash, context: { tier } });
           headers.append("Set-Cookie", "__Host-agentready-upgrade=1; Max-Age=30; Path=/; Secure; HttpOnly; SameSite=Lax");
         }
       }

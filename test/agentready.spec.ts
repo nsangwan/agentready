@@ -1671,6 +1671,9 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
       {}, { headers: { "user-agent": "MCPClient/1.0" } },
       { method: "HEAD", headers: navigation },
       ...[
+        { "sec-fetch-site": "none", referer: origin + "/pricing" },
+        { "user-agent": "Mozilla/5.0 curl" }, { "user-agent": "Mozilla/5.0 Prefetch" },
+        { "user-agent": "Mozilla/5.0 Googlebot" }, { "user-agent": "Mozilla/5.0 HeadlessChrome" },
         { "sec-fetch-site": "none" }, { "sec-fetch-site": "" }, { "sec-fetch-site": "same-site" },
         { "sec-fetch-site": "cross-site" }, { "user-agent": "Mozilla/5.0 Playwright" },
         { purpose: "prefetch" }, { "sec-purpose": "prefetch;prerender" },
@@ -1720,7 +1723,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     expect(cookie).toBe("__Host-agentready-upgrade=1; Max-Age=30; Path=/; Secure; HttpOnly; SameSite=Lax");
     const repeat = await click("/api/checkout/pro", "other=1; " + cookie.split(";")[0]);
     expect(repeat.status).toBe(307);
-    expect(repeat.headers.get("location")).toBe(first.headers.get("location"));
+    expect(repeat.headers.get("location")).not.toBe(first.headers.get("location"));
     expect(repeat.headers.has("set-cookie")).toBe(false);
     expect(events).toEqual([expect.objectContaining({ stage: "upgrade_click", route: "/checkout/pro" })]);
     expect(events[0]).toMatchObject({ ipHash: (await signHmacHex("test-hash-key", "agentready:checkout:198.51.100.7")).slice(0, 16) });
@@ -1743,12 +1746,70 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     }
   });
 
-  it.each(["/checkout/pro", "/api/checkout/pro", "/checkout/pro-monthly", "/api/checkout/monthly"])(
-    "redirects %s only to the configured Polar checkout", async path => {
-      const res = await invokeWorker(new Request(origin + path + "?next=https://example.org"));
-      expect(res.status).toBe(307);
-      expect(res.headers.get("location")).toBe(env.POLAR_CHECKOUT_URL);
-    });
+  it("requires an exact origin when only the referrer supplies the site", async () => {
+    const externalFetcher = vi.fn(async () => new Response(null, { status: 202 }));
+    for (const referer of ["invalid", origin + ".example.org/", origin + "/pricing"]) {
+      const headers = new Headers(navigation);
+      headers.delete("sec-fetch-site");
+      headers.set("referer", referer);
+      await invokeWorker(new Request(origin + "/checkout", { headers }), { externalFetcher });
+      expect(externalFetcher).toHaveBeenCalledTimes(referer === origin + "/pricing" ? 1 : 0);
+    }
+  });
+
+  const checkoutEnv = {
+    ...env, OPS_EVAL_INGEST_TOKEN: "test-hash-key",
+    POLAR_FIXPACK_19_CHECKOUT_URL: "https://buy.polar.sh/pack",
+    POLAR_AGENCY_29_CHECKOUT_URL: "https://buy.polar.sh/monitor",
+  };
+
+  it("assigns unique references and canonical telemetry routes across every checkout alias", async () => {
+    const references = new Set<string>();
+    const cookie = "__Host-ar-orders=" + crypto.randomUUID();
+    for (const prefix of ["/checkout", "/api/checkout"]) {
+      for (const suffix of ["", "/pro", "/monthly", "/pro-monthly", "/agentready-pro", "/agency", "/fix-pack"]) {
+        const tier = suffix === "/agency" || suffix === "/fix-pack" ? suffix : "/pro";
+        const target = tier === "/agency" ? checkoutEnv.POLAR_AGENCY_29_CHECKOUT_URL :
+          tier === "/fix-pack" ? checkoutEnv.POLAR_FIXPACK_19_CHECKOUT_URL : env.POLAR_CHECKOUT_URL;
+        for (const slash of ["", "/"]) {
+          const ctx = createExecutionContext();
+          const events: unknown[] = [];
+          const request = new Request(origin + prefix + suffix + slash + "?reference_id=spoof&next=https://example.org", {
+            headers: { ...navigation, cookie },
+          });
+          const res = await handleWorkerRequest(request, checkoutEnv, ctx, {
+            externalFetcher: async (_, init) => {
+              events.push(JSON.parse(String(init?.body)));
+              return new Response(null, { status: 202 });
+            },
+          });
+          await waitOnExecutionContext(ctx);
+          expect(res.status).toBe(307);
+          const location = new URL(res.headers.get("Location")!);
+          const reference = location.searchParams.get("reference_id")!;
+          expect(location.searchParams.getAll("reference_id")).toEqual([expect.stringMatching(/^[a-f0-9]{64}$/)]);
+          expect(references.has(reference)).toBe(false);
+          references.add(reference);
+          location.searchParams.delete("reference_id");
+          expect(location.href).toBe(target);
+          expect(events).toEqual([expect.objectContaining({ stage: "upgrade_click", route: "/checkout" + tier })]);
+          expect(JSON.stringify(events)).not.toContain(reference);
+        }
+      }
+    }
+  });
+
+  it("recovers repeat purchases with the original cookie after a signed webhook", async () => {
+    const { cookie, reference_id } = await checkout("fix-pack");
+    const res = await handleWorkerRequest(new Request(origin + "/api/checkout/agency", {
+      headers: { cookie, "X-PiStack-Internal": "1" },
+    }), checkoutEnv, createExecutionContext());
+    expect(res.headers.get("set-cookie")?.split(";")[0]).toBe(cookie);
+    const next = new URL(res.headers.get("location")!).searchParams.get("reference_id");
+    expect(next).not.toBe(reference_id);
+    await deliver("subscription.active", { id: "sub_repeat", product_id: "product_agency", metadata: { reference_id: next } });
+    expect((await env.AGENT_DO.getByName("__billing__").purchases(reference_id)).agency).toBeTruthy();
+  });
 
   it("enforces product, expiry, scope and refund ordering for bearer access", async () => {
     const license_key = "AGRD-REFUND-TEST";
@@ -1766,7 +1827,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     await deliver("order.paid", { ...order, product_id: "other" });
     await deliver("customer.updated", { ...order, product_id: product });
     expect(await lookup()).toEqual({ ok: true, active: false, tier: "free" });
-    const paid = { ...order, product_id: product };
+    const paid = { ...order, product_id: product, metadata: { ...order.metadata, reference_id: "a".repeat(64) } };
     await deliver("order.paid", { ...paid, expires_at: "2000-01-01" }, "2026-01-01");
     expect(await lookup()).toMatchObject({ active: false });
     await deliver("order.paid", { ...paid, expires_at: "2099-01-01" }, "2026-01-02");

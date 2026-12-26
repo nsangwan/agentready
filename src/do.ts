@@ -107,6 +107,10 @@ export class AgentReadyDO extends DurableObject<Env & Offers> {
           subject TEXT PRIMARY KEY, product TEXT NOT NULL, reference TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS purchase_owner ON purchases(reference);
+        CREATE TABLE IF NOT EXISTS checkout_links (
+          reference TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS checkout_expiry ON checkout_links(expires);
         CREATE TABLE IF NOT EXISTS monitored (
           domain TEXT PRIMARY KEY, previous INTEGER, score INTEGER, checked INTEGER NOT NULL DEFAULT 0
         );
@@ -282,6 +286,14 @@ export class AgentReadyDO extends DurableObject<Env & Offers> {
     };
   }
 
+  linkCheckout(reference: string, owner: string) {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    // Retain pending links for the lifetime of the recovery cookie.
+    sql.exec("DELETE FROM checkout_links WHERE expires <= ?", now);
+    sql.exec("INSERT INTO checkout_links VALUES (?, ?, ?)", reference, owner, now + 31536000000);
+  }
+
   async recordBillingEntitlement(p: {
     reference?: string; eventId: string; eventType: string; productId: string; key: string; customer: string;
     subscription: string; order: string; domain: string; active: boolean; expires: number; changed: number;
@@ -316,14 +328,16 @@ export class AgentReadyDO extends DurableObject<Env & Offers> {
         sql.exec("INSERT OR IGNORE INTO paid_orders VALUES (?) RETURNING order_id", p.order).toArray().length === 1;
       if (paid) sql.exec("INSERT INTO pending_paid (order_id, due) VALUES (?, ?)", p.order, Date.now());
       // A subscription update may have arrived before the original checkout metadata.
-      if (purchase && !purchase.reference && p.active && /^[a-f0-9]{64}$/.test(p.reference ?? "")) {
-        sql.exec("UPDATE purchases SET reference = ? WHERE subject = ?", p.reference!, subject);
+      let reference = purchase?.reference || "";
+      if (separate && !reference && p.active && p.reference && /^[a-f0-9]{64}$/.test(p.reference)) {
+        reference = sql.exec<{owner: string}>(
+          "SELECT owner FROM checkout_links WHERE reference = ?", p.reference).toArray()[0]?.owner ?? p.reference;
+        if (purchase) sql.exec("UPDATE purchases SET reference = ? WHERE subject = ?", reference, subject);
       }
       if (old && (old.changed > p.changed || (!old.active && p.active && old.changed === p.changed))) {
         return { recorded: false, paid };
       }
       if (separate) {
-        const reference = purchase?.reference || (p.active && /^[a-f0-9]{64}$/.test(p.reference ?? "") ? p.reference! : "");
         sql.exec("INSERT OR REPLACE INTO purchases VALUES (?, ?, ?)", subject, purchase?.product || p.productId, reference);
         // Keep new grants invisible to Pro license and customer lookups.
         sql.exec("INSERT OR REPLACE INTO polar_grants VALUES (?, '', '', ?, ?, ?, ?)",
