@@ -95,3 +95,10 @@ it("shows one closed pricing disclosure and explains retention", async () => {
   expect(purchases).toContain("No Fix-Pack or Agency purchase is linked to this browser yet.");
   expect(purchases).toContain("mailto:hello@pistacks.com");
 });
+
+it.each(["/", "/pricing"])("keeps paid offers and feedback clear on %s", async path => {
+  const html = await (await SELF.fetch(origin + path)).text();
+  expect(html).not.toMatch(/\$(99|249)|mailto:|workbench|deterministic|non-summing|Socrata|strictly unbundled|evidence graph|discrepancy sheet|co-pilot|Workers AI/i);
+  expect(html).toMatch(/data-upgrade-tier="fix-pack"[^>]*>[^<]+<\/a><details class="price-feedback">/);
+  expect(html).toContain("/b2b-agency-api");
+});

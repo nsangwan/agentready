@@ -1573,14 +1573,24 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
 
   it("binds a paid ZIP to one domain, isolates Pro and honors scoped refunds", async () => {
     const { reference_id, cookie } = await checkout("fix-pack");
+    const stages: string[] = [];
+    const probe = buildMockFetcher({});
     const download = (domain: string) => invokeWorker(new Request(env.APP_ORIGIN + "/api/v1/compile", {
       method: "POST", body: new URLSearchParams({ format: "zip", domain }),
       headers: { cookie, origin: env.APP_ORIGIN },
-    }), {externalFetcher: buildMockFetcher({})});
+    }), { externalFetcher: async (input, init) => {
+      if (String(input) === "https://ops.pistacks.com/v1/ingest") {
+        const event = JSON.parse(String(init?.body));
+        stages.push(event.stage);
+        return new Response(null, { status: 202 });
+      }
+      return probe(input, init);
+    } });
     const data = { id: "ord_pack", product_id: "product_pack", license_key: "AGRD-PACK", metadata: {reference_id, workspace_id: "ws"} };
     await deliver("order.paid", {...data, product: {id: "product_agency"}});
     const unpaid = await download("packed.io");
     expect(unpaid.status).toBe(403);
+    expect(stages).toEqual(["export_attempt"]);
     await expect(unpaid.json()).resolves.toMatchObject({
       ok: false,
       upgradeUrl: "https://agentready.pistacks.com/checkout/fix-pack",
@@ -1591,6 +1601,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     const billing = env.AGENT_DO.getByName("__billing__");
     expect(await billing.verifyLicenseKey(data.license_key)).toMatchObject({data: {valid: false}});
     const response = await download("packed.io");
+    expect(stages).toEqual(["export_attempt", "export_attempt", "export"]);
     expect(response.headers.get("Content-Type")).toBe("application/zip");
     const files = unzipSync(new Uint8Array(await response.arrayBuffer()));
     expect(strFromU8(files["llms.txt"])).toContain("packed.io");
@@ -1720,6 +1731,7 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
   });
 
   const navigation = {
+    referer: origin + "/pricing",
     "CF-Connecting-IP": "198.51.100.7",
     "sec-fetch-site": "same-origin", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document", "sec-fetch-user": "?1",
     "user-agent": "Mozilla/5.0", accept: "text/html",
@@ -1730,6 +1742,8 @@ describe("6. Polar Webhook HMAC Entitlement & SEO/MCP Discovery Routes", () => {
     for (const init of [
       {}, { headers: { "user-agent": "MCPClient/1.0" } },
       { method: "HEAD", headers: navigation },
+      { headers: Object.fromEntries(Object.entries(navigation).filter(([key]) => key !== "referer")) },
+      { headers: { ...navigation, referer: origin + ".example.org/" } },
       ...[
         { "sec-fetch-site": "none", referer: origin + "/pricing" },
         { "user-agent": "Mozilla/5.0 curl" }, { "user-agent": "Mozilla/5.0 Prefetch" },
@@ -2428,7 +2442,7 @@ describe("ops ingest payloads", () => {
     expect(events).toEqual([expect.objectContaining({ body: expect.objectContaining({ stage: "sample_run" }) })]);
   });
 
-  it("counts a low-scoring third-party audit as a real run only", async () => {
+  it("counts one own-data success even for a low-scoring real audit", async () => {
     const route = "/api/v1/audit";
     const { response, events } = await post(route, { domain: "low-score.example.org" });
     expect(response.status).toBe(200);
@@ -2437,7 +2451,16 @@ describe("ops ingest payloads", () => {
     expect(events).toStrictEqual([
       ingest({ kind: "funnel", stage: "real_run", route,
         context: JSON.stringify({ score: report.totalScore, grade: report.grade }) }),
+      ingest({ kind: "funnel", stage: "own_data_success", route,
+        context: JSON.stringify({ score: report.totalScore, grade: report.grade }) }),
     ]);
+  });
+
+  it.each(["127.0.0.1", "100.64.0.1", "10.0.0.1", "localhost"])("explains blocked audit of %s", async domain => {
+    const { response, events } = await post("/api/v1/audit", { domain });
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain("Enter a public domain");
+    expect(events).toEqual([]);
   });
 
   function mcpEvent(toolName: string, name = "unknown") {

@@ -147,16 +147,16 @@ export function validatePublicHostname(rawHost: string): { ok: true; hostname: s
   }
   if (isIpLiteral(hostname)) {
     if (isPrivateOrReservedIpv4(hostname)) {
-      return { ok: false, blocked: true, error: "Private, loopback, link-local, and CGNAT IP literals are blocked (SSRF protection)." };
+      return { ok: false, blocked: true, error: "Private, loopback, link-local, and CGNAT IP literals are blocked (SSRF protection). Enter a public domain such as example.com." };
     }
     return { ok: false, blocked: true, error: "Raw IP literals are blocked; provide a public registered domain name." };
   }
   if (BLOCKED_EXACT_HOSTS.has(hostname)) {
-    return { ok: false, blocked: true, error: `Reserved internal hostname "${hostname}" is blocked (SSRF protection).` };
+    return { ok: false, blocked: true, error: `Reserved internal hostname "${hostname}" is blocked (SSRF protection). Enter a public domain such as example.com.` };
   }
   for (const suffix of BLOCKED_SUFFIXES) {
     if (hostname.endsWith(suffix)) {
-      return { ok: false, blocked: true, error: `Internal or rebinding domain suffix "${suffix}" is blocked (SSRF protection).` };
+      return { ok: false, blocked: true, error: `Internal or rebinding domain suffix "${suffix}" is blocked (SSRF protection). Enter a public domain such as example.com.` };
     }
   }
   const labels = hostname.split(".");

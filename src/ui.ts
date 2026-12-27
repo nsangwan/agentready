@@ -232,7 +232,6 @@ export function renderLayout(opts: LayoutOptions): string {
         offers: [
           { "@type": "Offer", name: "Domain Fix-Pack · One-time", price: "19.00", priceCurrency: "USD", url: "https://agentready.pistacks.com/checkout/fix-pack" },
           { "@type": "Offer", name: "Agency · Monthly", price: "29.00", priceCurrency: "USD", url: "https://agentready.pistacks.com/checkout/agency" },
-          { "@type": "Offer", name: "Pro · Monthly", price: "99.00", priceCurrency: "USD", url: opts.polarCheckoutUrl },
         ],
       },
     ],
@@ -282,7 +281,7 @@ export function renderLayout(opts: LayoutOptions): string {
     <section id="checkout-success-banner" class="checkout-banner" role="status" aria-live="polite" hidden>
       <div>
         <strong>Payment received</strong>
-        <p style="margin:.35rem 0 0;color:var(--ink-2)">For the <strong>$19 Fix-Pack</strong> or <strong>$29/mo Agency Monitor</strong>, open <a href="/purchases">your purchases</a> in this same browser to download your ZIP or manage monitored sites. For <strong>Pro ($99/mo)</strong>, paste the <code>AGRD-</code> key from your Polar receipt email below.</p>
+        <p style="margin:.35rem 0 0;color:var(--ink-2)">For the <strong>$19 Fix-Pack</strong> or <strong>$29/mo Agency Monitor</strong>, open <a href="/purchases">your purchases</a> in this same browser to download your ZIP or manage monitored sites. For <strong>Pro</strong>, paste the <code>AGRD-</code> key from your Polar receipt email below.</p>
       </div>
       <div style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:center">
         <a href="/purchases" class="btn btn-sig">Open your purchases</a>
@@ -321,9 +320,9 @@ export function renderLayout(opts: LayoutOptions): string {
         <div class="wise-field">
           <label for="wise-plan">Plan</label>
           <select id="wise-plan" name="plan">
-            <option value="pro">AgentReady Pro ($99/mo)</option>
+            <option value="pro">AgentReady Pro</option>
             <option value="agency">AgentReady Agency (20–200 domains)</option>
-            <option value="team">AgentReady Team ($249/mo)</option>
+            <option value="team">AgentReady Team</option>
             <option value="enterprise">AgentReady Enterprise (custom)</option>
           </select>
         </div>
@@ -351,7 +350,7 @@ export function renderLayout(opts: LayoutOptions): string {
   </dialog>
   <footer class="ftr">
     <div class="wrap ftr-in">
-      <div>AgentReady probes live HTTP headers, crawler directives, SSR markup, <code>/llms.txt</code>, and MCP discovery across 25 rules.<br>We keep scrubbed run diagnostics for 30 days. Support: <a href="mailto:hello@pistacks.com">hello@pistacks.com</a></div>
+      <div>AgentReady probes live HTTP headers, crawler directives, SSR markup, <code>/llms.txt</code>, and MCP discovery across 25 rules.<br>We keep scrubbed run diagnostics for 30 days. <a href="/b2b-agency-api">Request an invoice or purchase approval</a></div>
       <div>
         <a href="/docs">API &amp; MCP Docs</a>
         <a href="/leaderboard">Benchmark</a>
@@ -525,19 +524,12 @@ export function renderLayout(opts: LayoutOptions): string {
               if (wiseStatus) {
                 wiseStatus.style.color = "var(--fail)";
                 wiseStatus.textContent = data.error || "Could not submit your invoice request.";
-                if (data.mailtoHref) {
-                  wiseStatus.appendChild(document.createTextNode(" "));
-                  const a = document.createElement("a");
-                  a.href = data.mailtoHref;
-                  a.textContent = "Open prepared email";
-                  wiseStatus.appendChild(a);
-                }
               }
             }
           } catch {
             if (wiseStatus) {
               wiseStatus.style.color = "var(--fail)";
-              wiseStatus.textContent = "Network error. Please try again or email nitin@pistacks.com.";
+              wiseStatus.textContent = "Network error. Please try again.";
             }
           } finally {
             if (wiseSubmit) wiseSubmit.disabled = false;
@@ -718,7 +710,7 @@ function renderProPanel(domain: string, checkout: string): string {
     <h3>Agency 25-Domain Monitor</h3>
     <p>Track daily score changes across client sites in <a href="/purchases">your purchases</a>.</p>
     ${offer("agency", "audit-agency")}
-    <h3 style="margin-top:1.5rem">Keep <span data-domain>${escapeHtml(domain)}</span> agent-ready after every deploy · $99/mo</h3>
+    <h3 style="margin-top:1.5rem">Keep <span data-domain>${escapeHtml(domain)}</span> agent-ready after every deploy</h3>
     <p>Upgrade to AgentReady Pro to run up to 500 monthly verified updates, receive weekly drift alerts across all 25 rules, and keep your hosted MCP bridge live for Claude, Cursor, and ChatGPT:<br>
       <code data-bridge>https://agentready.pistacks.com/mcp/${escapeHtml(domain)}</code></p>
     <ul>
@@ -726,7 +718,7 @@ function renderProPanel(domain: string, checkout: string): string {
       <li>500 monthly verified <code>/llms.txt</code> and <code>/.well-known/mcp.json</code> updates across your domains.</li>
     </ul>
     <div class="pro-actions">
-      <div class="upgrade-choice"><a class="btn btn-sec" href="${escapeHtml(checkout)}" data-upgrade-cta="post-audit-scorecard" data-polar-checkout="1" data-upgrade-tier="pro">Upgrade to Pro via Polar — $99/mo</a></div>
+      <div class="upgrade-choice"><a class="btn btn-sec" href="${escapeHtml(checkout)}" data-upgrade-cta="post-audit-scorecard" data-polar-checkout="1" data-upgrade-tier="pro">View Pro checkout</a></div>
       <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="pro" data-wise-domain="${escapeHtml(domain)}">Pay by Wise B2B invoice (USD/EUR/GBP/CAD)</button>
     </div>
   </aside>`;
@@ -913,11 +905,11 @@ export function renderHomePage(opts: {
     </section>
 
     <section class="card" aria-labelledby="pack-heading">
-      <h2 id="pack-heading">Get the fixes for one domain</h2>
+      <h2 id="pack-heading">$19 One-Time Fix-Pack for one domain</h2>
       <p>Download a ZIP with verified <code>llms.txt</code>, crawler rules, an MCP server card and a JSON-LD patch. Pay once with no renewal.</p>
       <div class="pro-actions">
         ${offer("fix-pack", "home_card")}
-        <a class="btn btn-sec" href="/pricing">Compare Agency ($29/mo) and Pro ($99/mo)</a>
+        <a class="btn btn-sec" href="/pricing">Compare plans · Agency Monitor $29/mo</a>
       </div>
     </section>
 
@@ -971,7 +963,7 @@ export function renderHomePage(opts: {
             html += '</div>';
 
             html += '<p class="num"><strong>Projected score after remediation</strong> · ' + rep.totalScore + ' → ' + (bun ? bun.afterScore : data.projectedScore) + ' / 100</p>';
-            html += ${JSON.stringify(packPanel())};
+            html += ${JSON.stringify(packPanel().replace(feedback, ""))};
             rep.rules.forEach(function(rule) {
               if (focusRules.includes(rule.id)) {
                 html += '<p><strong>' + esc(rule.id) + ' · ' + esc(rule.status) + '</strong> ' + esc(rule.evidence) + '</p>';
@@ -1000,7 +992,9 @@ export function renderHomePage(opts: {
               html += '</div>';
             }
             html += '</section>';
+            var priceForm = document.querySelector(".price-feedback");
             mount.innerHTML = html;
+            if (priceForm) mount.querySelector(".pack-panel .upgrade-choice").append(priceForm);
             var activeWsId = data.workspaceId || null;
             var activeWsState = data.state || null;
             var advisorMount = document.getElementById("home-advisor-mount");
@@ -1475,7 +1469,6 @@ export function renderPricingPage(opts: { appOrigin: string; polarCheckoutUrl: s
       </section>
       <section class="card" id="upgrade-pro" aria-labelledby="tier-pro">
         <h2 id="tier-pro">AgentReady Pro · Hosted MCP &amp; CI</h2>
-        <p class="num" style="font-size:2rem;font-weight:800;margin:.25rem 0">$99<span style="font-size:1rem;font-weight:500;color:var(--ink-3)"> / month</span></p>
         <p style="color:var(--ink-2)">For B2B SaaS teams keeping verified <code>/llms.txt</code> and hosted MCP endpoints live after every deploy.</p>
         <ul>
           <li><code>AGRD</code> license key activating instant Pro entitlements</li>
@@ -1484,7 +1477,7 @@ export function renderPricingPage(opts: { appOrigin: string; polarCheckoutUrl: s
           <li>CI/CD REST API &amp; remote MCP tool access for deploy-time regression gates</li>
         </ul>
         <div class="pro-actions">
-          <div class="upgrade-choice"><a class="btn btn-sec" href="${escapeHtml(opts.polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="pricing_pro">Subscribe via Polar — $99/mo ${ICONS.arrowRight}</a></div>
+          <div class="upgrade-choice"><a class="btn btn-sec" href="${escapeHtml(opts.polarCheckoutUrl)}" data-polar-checkout="1" data-upgrade-tier="pro" data-upgrade-cta="pricing_pro">View Pro checkout ${ICONS.arrowRight}</a></div>
           <button type="button" class="btn btn-sec" data-open-wise-modal="1" data-wise-plan="pro">Request Wise B2B invoice (USD/EUR/GBP/CAD)</button>
         </div>
       </section>
@@ -1492,9 +1485,9 @@ export function renderPricingPage(opts: { appOrigin: string; polarCheckoutUrl: s
   `;
 
   return renderLayout({
-    title: "Pricing — $19 Fix-Pack, $29/mo Agency and $99/mo Pro",
+    title: "Pricing — $19 One-Time Fix-Pack and $29/mo Agency Monitor",
     description:
-      "Free audits, $19 one-time domain fixes, $29/mo agency monitoring and $99/mo Pro with CI.",
+      "Free audits, $19 one-time domain fixes, and $29/mo monitoring for up to 25 domains.",
     canonicalUrl: `${opts.appOrigin}/pricing`,
     currentPath: "/pricing",
     polarCheckoutUrl: opts.polarCheckoutUrl,
@@ -1667,7 +1660,7 @@ export function renderComparisonPage({ a, b, appOrigin, polarCheckoutUrl }: Page
         <div class="scores">${score(a)}${score(b)}</div>
         <div class="samples">
           ${offer("fix-pack", "compare-page")}
-          <a class="btn btn-sec" href="/pricing">Compare Agency ($29/mo) and Pro ($99/mo)</a>
+          <a class="btn btn-sec" href="/pricing">Compare plans · Agency Monitor $29/mo</a>
           <button class="btn btn-sec" data-copy-target="share-url">Copy share URL</button>
           <button class="btn btn-sec" data-copy-target="share-badge">Copy Markdown badge</button>
         </div>

@@ -250,7 +250,7 @@ type TelemetryEvent = {
   route: string;
   context: Record<string, string | number>;
 } & (
-  | { kind: "funnel"; stage: "sample_run" | "real_run" | "lead_intent" }
+  | { kind: "funnel"; stage: "sample_run" | "real_run" | "own_data_success" | "export_attempt" | "export" | "lead_intent" }
   | { kind: "funnel"; stage: "upgrade_click"; ipHash: string }
   | { kind: "funnel"; stage: "mcp_call"; toolName: string; clientInfo: { name: string } }
   | { kind: "friction"; category: "verifier_fail" | "billing"; rule: string; message: string }
@@ -1402,6 +1402,14 @@ async function routeRequest(
   const track = (event: TelemetryEvent) => {
     if (telemetryAllowed) emitTelemetry(ctx, event, fetcher);
   };
+  const speculative = ["purpose", "sec-purpose", "x-purpose", "x-moz"].some(
+    name => /prefetch|prerender/i.test(request.headers.get(name) ?? ""),
+  );
+  const trackExport = (stage: "export_attempt" | "export", artifact: string) => {
+    if (!isHead && !speculative) {
+      track({ kind: "funnel", stage, route: "/api/v1/export", context: { artifact } });
+    }
+  };
   const method = request.method.toUpperCase();
   const appOrigin = (env.APP_ORIGIN || `${url.protocol}//${url.host}`).replace(/\/$/, "");
   const target = livePolarTarget(env.POLAR_CHECKOUT_URL);
@@ -1749,6 +1757,11 @@ async function routeRequest(
           return jsonResponse({ ok: false, error: snap.error }, snap.status, { "Cache-Control": "private, no-store" });
         }
 
+        // Only count public audit downloads. Never send workspace paths or staging activity.
+        const countExport = (stage: "export_attempt" | "export") => {
+          if (!snap.isStaging) trackExport(stage, artifactName);
+        };
+        countExport("export_attempt");
         const artifacts = buildWorkspaceArtifacts({
           report: snap.report,
           resources: snap.resources,
@@ -1762,6 +1775,7 @@ async function routeRequest(
         const scopeTag = snap.isStaging ? "-staging" : "";
 
         if (artifactName === "dossier.html") {
+          countExport("export");
           return new Response(artifacts.dossierHtml, {
             status: 200,
             headers: {
@@ -1777,6 +1791,7 @@ async function routeRequest(
 
         if (artifactName === "audit-workbook.xlsx") {
           const xlsxBytes = buildAuditWorkbookXlsx(snap.report, artifacts);
+          countExport("export");
           return new Response(new Uint8Array(xlsxBytes), {
             status: 200,
             headers: {
@@ -1790,6 +1805,7 @@ async function routeRequest(
 
         if (artifactName === "preview-kit.zip") {
           const previewZip = buildPreviewKitZip(artifacts);
+          countExport("export");
           return new Response(new Uint8Array(previewZip), {
             status: 200,
             headers: {
@@ -1832,6 +1848,7 @@ async function routeRequest(
         }
 
         const prodZip = buildProductionKitZip(artifacts);
+        countExport("export");
         return new Response(new Uint8Array(prodZip), {
           status: 200,
           headers: {
@@ -1914,14 +1931,11 @@ async function routeRequest(
             <a class="btn btn-sec" href="/pricing">Back to pricing</a></div></section>`,
         }));
       }
-      const speculative = ["purpose", "sec-purpose", "x-purpose", "x-moz"].some(
-        name => /prefetch|prerender/i.test(request.headers.get(name) ?? ""),
-      );
       // MCP discovery exposes the same link. Only count user-activated document navigations.
       const site = request.headers.get("sec-fetch-site");
       const referrer = request.headers.get("referer");
-      const sameOrigin = site === "same-origin" ||
-        (site === null && !!referrer && URL.parse(referrer)?.origin === url.origin);
+      const sameOrigin = (site === "same-origin" || site === null) &&
+        !!referrer && URL.parse(referrer)?.origin === url.origin;
       const navigation = sameOrigin &&
         request.headers.get("sec-fetch-user") === "?1" &&
         request.headers.get("sec-fetch-mode") === "navigate" &&
@@ -2214,6 +2228,7 @@ async function routeRequest(
         for (const [k, v] of fd.entries()) {
           if (typeof v === "string" && !(k in formObj)) formObj[k] = v;
         }
+        sample = formObj.source === "sample";
         skipEval = syntheticInput(formObj);
         rawDomain = extractDomainInput(formObj);
         isBrowserForm = !(request.headers.get("accept") || "").includes("application/json");
@@ -2245,12 +2260,14 @@ async function routeRequest(
         });
       }
 
-      track({
-        kind: "funnel", stage: sample ? "sample_run" : "real_run", route: path,
-        context: { score: result.report.totalScore, grade: result.report.grade },
-      });
-
-      if (!skipEval) recordRun(result.report.domain, result.report);
+      const context = { score: result.report.totalScore, grade: result.report.grade };
+      if (sample) {
+        track({ kind: "funnel", stage: "sample_run", route: path, context });
+      } else if (!skipEval) {
+        track({ kind: "funnel", stage: "real_run", route: path, context });
+        track({ kind: "funnel", stage: "own_data_success", route: path, context });
+        recordRun(result.report.domain, result.report);
+      }
       if (isBrowserForm) {
         return Response.redirect(`${appOrigin}/audit/${encodeURIComponent(result.report.domain)}`, 303);
       }
@@ -2297,6 +2314,7 @@ async function routeRequest(
       if (pack) {
         const domain = normalizeAndValidateDomain(rawDomain);
         if (!domain.ok) return jsonResponse({ ok: false, error: domain.error }, 400);
+        if (!syntheticInput(body)) trackExport("export_attempt", "fix-pack.zip");
         if (!owner) return paymentRequired();
         const { domains } = await billing().purchases(owner);
         if (!domains.includes(domain.domain) && !domains.includes("")) return paymentRequired();
@@ -2343,6 +2361,7 @@ async function routeRequest(
         // Claim only after generating the archive. Concurrent claims serialize in the billing DO.
         const domain = compiled.report.domain;
         if (!(await billing().purchases(owner, domain)).domains.includes(domain)) return paymentRequired();
+        if (!syntheticInput(body)) trackExport("export", "fix-pack.zip");
         return download;
       }
       if (!syntheticInput(body)) recordRun(compiled.report.domain, {
