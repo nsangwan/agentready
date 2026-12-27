@@ -78,7 +78,7 @@ p,li{text-wrap:pretty}
 .nav .btn-sig{color:#0B1320;font-weight:700}
 main.wrap{padding-block:1.5rem 4rem}
 .radar-shell{background:linear-gradient(155deg,var(--bezel) 0%,var(--bezel-2) 100%);color:var(--bezel-ink);border:1px solid var(--bezel-line);border-radius:16px;padding:1.5rem;margin-bottom:1.5rem;box-shadow:0 16px 36px rgba(8,21,33,.18)}
-.radar-grid{display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,.95fr);gap:1.35rem;align-items:start}
+.radar-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:1.1rem;align-items:start}
 .kicker{display:inline-flex;align-items:center;gap:.45rem;font-size:.74rem;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--cyan);margin-bottom:.65rem}
 .kicker-dot{width:8px;height:8px;border-radius:999px;background:#10B981;box-shadow:0 0 0 3px rgba(16,185,129,.22)}
 .radar-shell h1{font-size:clamp(1.85rem,3.1vw,2.5rem);color:#FFFFFF;margin-bottom:.6rem}
@@ -265,7 +265,7 @@ export function renderLayout(opts: LayoutOptions): string {
       <a class="brand" href="/">
         <img src="/logo.png" alt="AgentReady brand mark" width="30" height="30">
         <span>AgentReady</span>
-        <span class="brand-tag mono">25-Rule Edge Probe</span>
+        <span class="brand-tag mono">AI Search &amp; Agent Check</span>
       </a>
       <nav class="nav" aria-label="Primary navigation">
         ${navLink("/", "Live Probe")}
@@ -273,7 +273,7 @@ export function renderLayout(opts: LayoutOptions): string {
         ${navLink("/b2b-agency-api", "Agencies")}
         ${navLink("/docs", "MCP & API")}
         ${navLink("/pricing", "Pricing")}
-        ${offer("fix-pack", "header")}
+        ${opts.currentPath === "/pricing" ? offer("fix-pack", "header") : ""}
       </nav>
     </div>
   </header>
@@ -765,7 +765,7 @@ export function renderHomePage(opts: {
     <section class="radar-shell" aria-label="Live 25-rule AI crawler and MCP probe">
       <div class="radar-grid">
         <div>
-          <div class="kicker mono"><span class="kicker-dot" aria-hidden="true"></span><span>LIVE HTTP EDGE TELEMETRY · 6-SECOND CONCURRENT PROBE</span></div>
+          <div class="kicker mono"><span class="kicker-dot" aria-hidden="true"></span><span>LIVE WEBSITE CHECK · CHATGPT, CLAUDE &amp; PERPLEXITY</span></div>
           <h1>${diagnostic?.title ?? "Catch silent blocks hiding your site from AI search and coding agents"}</h1>
           <p class="radar-lead">${diagnostic?.description ?? "One WAF rule, SPA router fallback, or empty client-rendered shell can wipe your docs out of ChatGPT Search, Claude, and Perplexity overnight. Probe live HTTP responses across 25 rules and generate verified fixes in seconds."}</p>
           <div class="probe-box">
@@ -789,6 +789,10 @@ export function renderHomePage(opts: {
                   <input id="staging-file-input" type="file" multiple accept=".txt,.xml,.json,.yaml,.yml,.html,.htm,.md,.zip">
                 </label>
                 <div id="upload-preview-list" class="upload-file-list"></div>
+                <label style="display:grid;gap:.3rem;color:#E2E8F0;font-size:.83rem">
+                  <span>Or paste draft <code>robots.txt</code>, <code>llms.txt</code>, or HTML directly</span>
+                  <textarea id="staging-paste-input" rows="3" placeholder="Paste robots.txt directives, llms.txt markdown, or HTML markup..." style="width:100%;padding:.5rem .65rem;border-radius:7px;border:1px solid #334E68;background:#FFFFFF;color:#0F172A;font:inherit"></textarea>
+                </label>
                 <div class="upload-row">
                   <input id="staging-domain-input" type="text" placeholder="Optional target domain (e.g. docs.acme.io)">
                   <label style="display:inline-flex;align-items:center;gap:.35rem;color:#E2E8F0;cursor:pointer">
@@ -801,7 +805,7 @@ export function renderHomePage(opts: {
             <div id="audit-status" aria-live="polite"></div>
           </div>
         </div>
-        <aside class="specimen num" aria-label="Caught regression specimen trace">
+        <details class="specimen num" aria-label="Caught regression specimen trace"><summary class="spec-title mono" style="cursor:pointer">See an example caught regression (53/100 → 96/100)</summary><div style="margin-top:.65rem">
           <div class="spec-hdr">
             <span class="spec-title mono">Caught Regression Trace · acmecloud.io</span>
             <span class="spec-delta mono">53/100 (D) &rarr; 96/100 (A)</span>
@@ -823,8 +827,8 @@ export function renderHomePage(opts: {
               <div class="spec-top mono"><span>AR-11..25 · Verified Fix Bundle</span><span class="spec-pts-good">+43 pts</span></div>
               <p class="spec-note">Generated spec-checked <code>/llms.txt</code> (25/25) + hosted <code>POST /mcp/acmecloud.io</code> bridge.</p>
             </li>
-          </ul>
-        </aside>
+          </ul></div>
+        </details>
       </div>
     </section>
 
@@ -836,10 +840,10 @@ export function renderHomePage(opts: {
       ${checks.map(({ id, text }) => `<p><strong class="mono">${id}</strong> ${escapeHtml(text)}</p>`).join("")}
     </section>` : `
 
-    <section class="card" aria-labelledby="pillars-heading">
+    <details class="card"><summary id="pillars-heading" style="cursor:pointer;font-weight:700">What the 25-rule check verifies (5 pillars · 100 points)</summary><div style="margin-top:.85rem">
       <div class="score-hero" style="margin-bottom:.85rem">
         <div>
-          <h2 id="pillars-heading" style="margin-bottom:.2rem">Five live HTTP verification pillars (100 points)</h2>
+          <h2 style="margin-bottom:.2rem;font-size:1.1rem">Five live HTTP verification pillars (100 points)</h2>
           <p style="margin:0;color:var(--ink-2);font-size:.92rem">Unauthenticated edge requests measure exactly what non-JS crawlers and MCP clients receive.</p>
         </div>
         <div class="samples" style="margin-top:0" aria-label="Focused diagnostic tools">
@@ -867,8 +871,8 @@ export function renderHomePage(opts: {
           <h3>5. MCP Discovery <span class="num">(20)</span></h3>
           <p><code>AR-21..25</code>: <code>/.well-known/mcp.json</code> validity, <code>streamable-http</code> endpoint, CORS headers, tool schemas, and auth contact.</p>
         </div>
-      </div>
-    </section>
+      </div></div>
+    </details>
 
     `}
 
@@ -876,10 +880,10 @@ export function renderHomePage(opts: {
       ${diagnostics.map(d => `<a class="chip" href="${d.path}">${d.title}</a>`).join("")}
     </nav>` : ""}
 
-    <section class="card" aria-labelledby="bench-heading">
+    <details class="card"><summary id="bench-heading" style="cursor:pointer;font-weight:700">Recent public domain scorecards &amp; benchmark</summary><div style="margin-top:.85rem">
       <div class="score-hero" style="margin-bottom:.9rem">
         <div>
-          <h2 id="bench-heading" style="margin-bottom:.2rem">Live B2B Agent-Readiness Benchmark</h2>
+          <h2 style="margin-bottom:.2rem;font-size:1.1rem">Live B2B Agent-Readiness Benchmark</h2>
           <p style="margin:0;color:var(--ink-2);font-size:.92rem">Recent verified public scorecards. Click any hostname for rule-by-rule HTTP evidence.</p>
         </div>
         <a class="btn btn-sec" href="/leaderboard">Full Benchmark &amp; Head-to-Head ${ICONS.arrowRight}</a>
@@ -901,17 +905,19 @@ export function renderHomePage(opts: {
             ${topRows}
           </tbody>
         </table>
-      </div>
-    </section>
+      </div></div>
+    </details>
 
-    <section class="card" aria-labelledby="pack-heading">
-      <h2 id="pack-heading">$19 One-Time Fix-Pack for one domain</h2>
-      <p>Download a ZIP with verified <code>llms.txt</code>, crawler rules, an MCP server card and a JSON-LD patch. Pay once with no renewal.</p>
-      <div class="pro-actions">
-        ${offer("fix-pack", "home_card")}
-        <a class="btn btn-sec" href="/pricing">Compare plans · Agency Monitor $29/mo</a>
+    <details class="card">
+      <summary id="pack-heading" style="cursor:pointer;font-weight:700">Need ready-to-merge fix files or daily domain monitoring? View plans</summary>
+      <div style="margin-top:.75rem">
+        <p>Download a ZIP with verified <code>llms.txt</code>, crawler rules, an MCP server card and a JSON-LD patch. Pay once with no renewal.</p>
+        <div class="pro-actions">
+          ${offer("fix-pack", "home_card")}
+          <a class="btn btn-sec" href="/pricing">Compare plans · Agency Monitor $29/mo</a>
+        </div>
       </div>
-    </section>
+    </details>
 
     <script>
       (function() {
@@ -970,10 +976,10 @@ export function renderHomePage(opts: {
               }
             });
             html += '<div class="advisor-bar">';
-            html += '<button type="button" class="btn btn-ink" id="open-advisor-btn">Open Readiness Engineer Chat</button>';
-            html += '<button type="button" class="btn btn-sec" data-quick-export="dossier.html">Executive Dossier (.html)</button>';
-            html += '<button type="button" class="btn btn-sec" data-quick-export="audit-workbook.xlsx">25-Rule Workbook (.xlsx)</button>';
-            html += '<button type="button" class="btn btn-sec" data-quick-export="preview-kit.zip">Preview Diff Kit (.zip)</button>';
+            html += '<button type="button" class="btn btn-ink" data-quick-export="preview-kit.zip">Download Fix Preview</button>';
+            html += '<button type="button" class="btn btn-sec" data-quick-export="audit-workbook.xlsx">Download Audit Workbook</button>';
+            html += '<button type="button" class="btn btn-sec" data-quick-export="dossier.html">Printable Summary</button>';
+            html += '<button type="button" class="btn btn-sec" id="open-advisor-btn">Ask Readiness Advisor</button>';
             html += '</div>';
             html += '<div id="home-advisor-mount"></div>';
             if (bun) {
@@ -1192,10 +1198,10 @@ export function renderAuditScorecardPage(opts: {
       </div>
       ${packPanel()}
       <div class="advisor-bar">
-        <button type="button" class="btn btn-ink" id="scorecard-open-advisor">Open Readiness Engineer Chat</button>
-        <button type="button" class="btn btn-sec" data-scorecard-export="dossier.html">Executive Dossier (.html)</button>
-        <button type="button" class="btn btn-sec" data-scorecard-export="audit-workbook.xlsx">25-Rule Workbook (.xlsx)</button>
-        <button type="button" class="btn btn-sec" data-scorecard-export="preview-kit.zip">Preview Diff Kit (.zip)</button>
+        <button type="button" class="btn btn-ink" data-scorecard-export="preview-kit.zip">Download Fix Preview</button>
+        <button type="button" class="btn btn-sec" data-scorecard-export="audit-workbook.xlsx">Download Audit Workbook</button>
+        <button type="button" class="btn btn-sec" data-scorecard-export="dossier.html">Printable Summary</button>
+        <button type="button" class="btn btn-sec" id="scorecard-open-advisor">Ask Readiness Advisor</button>
       </div>
       <div id="scorecard-advisor-mount"></div>
       <div class="grid-5" style="margin-top:1.25rem">

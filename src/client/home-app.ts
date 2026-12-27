@@ -96,6 +96,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const previewList = document.getElementById("upload-preview-list");
   const uploadBtn = document.getElementById("staging-upload-btn") as HTMLButtonElement | null;
   const stagingDomainInput = document.getElementById("staging-domain-input") as HTMLInputElement | null;
+  const stagingPasteInput = document.getElementById("staging-paste-input") as HTMLTextAreaElement | null;
   const stagingMergeCb = document.getElementById("staging-merge-checkbox") as HTMLInputElement | null;
   const statusEl = document.getElementById("audit-status");
   const mount = document.getElementById("live-result-mount");
@@ -141,8 +142,20 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   uploadBtn?.addEventListener("click", async () => {
-    if (!selectedFiles.length) {
-      if (statusEl) statusEl.innerHTML = '<div class="err-box">Select one or more local files first.</div>';
+    const pastedRaw = stagingPasteInput?.value.trim() || "";
+    const filesToSend = [...selectedFiles];
+    if (!filesToSend.length && pastedRaw) {
+      const inferredName = /^\s*<!doctype|^\s*<html/i.test(pastedRaw)
+        ? "index.html"
+        : /^\s*user-agent\s*:/im.test(pastedRaw)
+          ? "robots.txt"
+          : /^\s*openapi\s*:/im.test(pastedRaw)
+            ? "openapi.yaml"
+            : "llms.txt";
+      filesToSend.push(new File([pastedRaw], inferredName, { type: "text/plain" }));
+    }
+    if (!filesToSend.length) {
+      if (statusEl) statusEl.innerHTML = '<div class="err-box">Select a local file or paste text above first.</div>';
       return;
     }
     uploadBtn.disabled = true;
@@ -152,7 +165,7 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       const fd = new FormData();
       const overrides: Record<string, string> = {};
-      selectedFiles.forEach((f, idx) => {
+      filesToSend.forEach((f, idx) => {
         fd.append(`file_${idx}`, f, f.name);
         const sel = previewList?.querySelector(`[data-file-override="${idx}"]`) as HTMLSelectElement | null;
         if (sel?.value) overrides[f.name] = sel.value;
@@ -192,10 +205,10 @@ document.addEventListener("DOMContentLoaded", () => {
           `<p class="num"><strong>Projected score after remediation</strong> · ${rep.totalScore} → ${data.projectedScore} / 100</p>` +
           warnHtml +
           `<div class="advisor-bar">` +
-          `<button type="button" class="btn btn-ink" id="open-advisor-btn">Open Readiness Engineer Chat</button>` +
-          `<a class="btn btn-sec" href="/api/v1/workspace/${esc(data.workspaceId)}/export/dossier.html" download>Executive Dossier (.html)</a>` +
-          `<a class="btn btn-sec" href="/api/v1/workspace/${esc(data.workspaceId)}/export/audit-workbook.xlsx" download>25-Rule Workbook (.xlsx)</a>` +
-          `<a class="btn btn-sec" href="/api/v1/workspace/${esc(data.workspaceId)}/export/preview-kit.zip" download>Preview Diff Kit (.zip)</a>` +
+          `<a class="btn btn-ink" href="/api/v1/workspace/${esc(data.workspaceId)}/export/preview-kit.zip" download>Download Fix Preview</a>` +
+          `<a class="btn btn-sec" href="/api/v1/workspace/${esc(data.workspaceId)}/export/audit-workbook.xlsx" download>Download Audit Workbook</a>` +
+          `<a class="btn btn-sec" href="/api/v1/workspace/${esc(data.workspaceId)}/export/dossier.html" download>Printable Summary</a>` +
+          `<button type="button" class="btn btn-sec" id="open-advisor-btn">Ask Readiness Advisor</button>` +
           `</div>` +
           `<div id="home-advisor-mount"></div>` +
           `</section>`;
